@@ -106,6 +106,10 @@ if(COBRA_VERIFY_BACKEND)
         add_executable(test_sweep verify/test_sweep.cpp)
         target_link_libraries(test_sweep PRIVATE cobra-verify GTest::gtest_main)
         gtest_discover_tests(test_sweep)
+
+        add_executable(test_constant_product verify/test_constant_product.cpp)
+        target_link_libraries(test_constant_product PRIVATE cobra-verify GTest::gtest_main)
+        gtest_discover_tests(test_constant_product)
     endif()
 
 endif()

@@ -1437,7 +1437,7 @@ namespace cobra {
             // and loads again must not read a verdict an older build wrote
             // under another fingerprint or another set of techniques. Bumped
             // whenever either changes.
-            constexpr uint64_t kRecordVersion = 5;
+            constexpr uint64_t kRecordVersion = 6;
             tag = mix(tag, kRecordVersion);
             return tag;
         }

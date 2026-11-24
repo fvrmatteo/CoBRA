@@ -221,3 +221,56 @@ TEST(Z3VerifierTest, DenseConstantProductProved) {
     EXPECT_TRUE(result.equivalent);
     EXPECT_FALSE(result.unknown);
 }
+
+namespace {
+
+    uint64_t OddInverse(uint64_t k) {
+        uint64_t inverse = k; // right to 3 bits for an odd k; each step doubles that
+        for (int step = 0; step < 5; ++step) {
+            inverse *= 2 - k * inverse;
+        }
+        return inverse;
+    }
+
+    // `((x·k - d) & (d - x·k)) - 1 < 0`: the lowest set bit of `x·k - d`, less one,
+    // is negative only when there is none, so the test reads `x·k == d`. The
+    // second product is by `-k`, as an optimiser writes `d - x·k`.
+    std::unique_ptr< Expr > ZeroTestOverOppositeProducts(uint64_t k, uint64_t d) {
+        const auto x   = [] { return Expr::Variable(0); };
+        const auto c   = [](uint64_t v) { return Expr::Constant(v); };
+        auto low       = Expr::Add(Expr::Mul(x(), c(k)), c(0 - d));
+        auto high      = Expr::Add(Expr::Mul(x(), c(0 - k)), c(d));
+        auto lowestBit = Expr::BitwiseAnd(std::move(low), std::move(high));
+        return Expr::CmpSlt(Expr::Add(std::move(lowestBit), c(~uint64_t{ 0 })), c(0));
+    }
+
+} // namespace
+
+// One value multiplied by `k` and by `-k`: each product built on its own is a
+// circuit the solver cannot relate to the other, and this identity stayed
+// `unknown` past a minute; built on one shared product it is proved at once.
+TEST(Z3VerifierTest, ZeroTestOverOppositeProductsProved) {
+    const uint64_t k = 1099511628211ULL;
+    const uint64_t d = 358500389574113596ULL;
+    auto original    = ZeroTestOverOppositeProducts(k, d);
+    auto simplified  = Expr::CmpEq(Expr::Variable(0), Expr::Constant(d * OddInverse(k)));
+    Z3VerificationSettings settings;
+    settings.timeout_ms = 2000;
+    const auto result   = Z3VerifyExprs(*original, *simplified, { "x" }, 64, settings);
+    EXPECT_TRUE(result.equivalent);
+    EXPECT_FALSE(result.unknown);
+}
+
+// Sharing the product changes the circuit, not the question: a wrong root is
+// still refuted.
+TEST(Z3VerifierTest, ZeroTestOverOppositeProductsWrongRootRefuted) {
+    const uint64_t k = 1099511628211ULL;
+    const uint64_t d = 358500389574113596ULL;
+    auto original    = ZeroTestOverOppositeProducts(k, d);
+    auto simplified  = Expr::CmpEq(Expr::Variable(0), Expr::Constant(d * OddInverse(k) + 1));
+    Z3VerificationSettings settings;
+    settings.timeout_ms = 2000;
+    const auto result   = Z3VerifyExprs(*original, *simplified, { "x" }, 64, settings);
+    EXPECT_FALSE(result.equivalent);
+    EXPECT_FALSE(result.unknown);
+}

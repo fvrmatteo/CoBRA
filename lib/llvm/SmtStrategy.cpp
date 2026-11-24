@@ -343,6 +343,33 @@ namespace cobra {
             std::unordered_map< const Expr *, llvm::Value * > memo_;
         };
 
+        // Whether `value` is also multiplied, at `width` bits, by a constant related
+        // to `factor` (`RelatedFactors`: the same odd factor up to sign and a power
+        // of two) by an instruction other than `self`. Those products are built on
+        // one shared product (cobra/verify/ConstantProduct.h); read off the value's
+        // uses, the choice is the same whichever question translates the product.
+        bool HasRelatedProduct(
+            const llvm::Value &value, const llvm::Instruction &self, uint64_t factor, unsigned width
+        ) {
+            for (const auto *user : value.users()) {
+                const auto *other = llvm::dyn_cast< llvm::BinaryOperator >(user);
+                if (other == nullptr || other == &self || other->getOpcode() != llvm::Instruction::Mul
+                    || !other->getType()->isIntegerTy(width))
+                {
+                    continue;
+                }
+                for (unsigned side = 0; side < 2; ++side) {
+                    const auto *constant = llvm::dyn_cast< llvm::ConstantInt >(other->getOperand(side));
+                    if (constant != nullptr && other->getOperand(1 - side) == &value
+                        && RelatedFactors(factor, constant->getZExtValue(), width))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         // ---- the optimized function, back to the solver ---------------------
         //
         // Every integer is a bitvector, an `i1` one of width one, so a
@@ -405,9 +432,13 @@ namespace cobra {
                     case llvm::Instruction::Sub:
                         return binary(Kind::BV_SUB);
                     case llvm::Instruction::Mul:
-                        // A product by a constant as the shifts it is (cobra/verify/ConstantProduct.h).
+                        // A product by a constant as the shifts it is, or on one product shared
+                        // with the value's products by related constants (cobra/verify/ConstantProduct.h).
                         for (unsigned side = 0; side < 2 && width <= 64; ++side) {
                             if (const auto *factor = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(side))) {
+                                if (HasRelatedProduct(*inst->getOperand(1 - side), *inst, factor->getZExtValue(), width)) {
+                                    return SharedConstantProduct(terms_, op(1 - side), factor->getZExtValue(), width);
+                                }
                                 if (auto product =
                                         ConstantProduct(terms_, op(1 - side), factor->getZExtValue(), width))
                                 {
