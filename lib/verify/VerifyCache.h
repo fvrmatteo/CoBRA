@@ -53,6 +53,10 @@ namespace cobra::verify_detail {
         out += std::to_string(static_cast< int >(settings.unknown_result_mode));
         out += ':';
         out += std::to_string(settings.rewrite_level);
+        // Whether a question comes back unknown depends on how its products by
+        // constants were written.
+        out += ':';
+        out += std::to_string(static_cast< int >(settings.constant_products));
         // How many variables, not what they are called: the names never reach
         // the solver, and a host names its leaves afresh every time it finds
         // them, so a key holding them missed every question asked again. They

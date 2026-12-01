@@ -14,6 +14,13 @@
 // A question that multiplies one value by related constants - `c` and `-c`, or `c` and
 // `c · 2^k` - is asked with those products built on one shared product instead
 // (`SharedConstantProduct`, `ConstantProducts`); every other product keeps the form above.
+//
+// Which of these a question gets is `Z3VerificationSettings::constant_products`
+// (`EncodeConstantProduct`): the solver's multiplier for every product (kPlain), the
+// non-adjacent form (kDense), or that and the shared product (kRelated, the default).
+
+#include "cobra/verify/ProductFactor.h"
+#include "cobra/verify/Z3Verifier.h"
 
 #include <bitwuzla/cpp/bitwuzla.h>
 
@@ -71,44 +78,6 @@ namespace cobra {
         return sum.value_or(tm.mk_bv_zero(sort));
     }
 
-    // A constant as a product by it reads: `c = ±odd · 2^shift` modulo `2^width`.
-    // A product by `c` and one by `-c` or by `c · 2^k` are products by the same
-    // odd factor, and `odd` is the one of the pair `o`, `-o` (taken at the
-    // `width - shift` bits a product shifted by `shift` keeps) whose top bit is
-    // clear - so every constant of such a family names the same `odd`.
-    struct ProductFactor
-    {
-        uint64_t odd;
-        uint32_t shift;
-        bool negated;
-    };
-
-    inline std::optional< ProductFactor > FactorOf(uint64_t c, uint32_t width) {
-        if (width == 0 || width > 64) {
-            return std::nullopt;
-        }
-        c &= width == 64 ? ~uint64_t{ 0 } : ((uint64_t{ 1 } << width) - 1);
-        if (c == 0) {
-            return std::nullopt;
-        }
-        const auto shift   = static_cast< uint32_t >(std::countr_zero(c));
-        const uint32_t bits = width - shift;
-        const uint64_t odd  = c >> shift;
-        if (bits < 2 || (odd & (uint64_t{ 1 } << (bits - 1))) == 0) {
-            return ProductFactor{ odd, shift, false };
-        }
-        const uint64_t kept = bits == 64 ? ~uint64_t{ 0 } : ((uint64_t{ 1 } << bits) - 1);
-        return ProductFactor{ (uint64_t{ 0 } - odd) & kept, shift, true };
-    }
-
-    // Whether a product of one value by `a` and one by `b` are worth building on
-    // one shared product: different constants with the same odd factor.
-    inline bool RelatedFactors(uint64_t a, uint64_t b, uint32_t width) {
-        const auto fa = FactorOf(a, width);
-        const auto fb = FactorOf(b, width);
-        return fa && fb && fa->odd == fb->odd && (fa->shift != fb->shift || fa->negated != fb->negated);
-    }
-
     // `x * c` built on the product by its odd factor, `±((x * odd) << shift)`, the
     // product by `odd` written as `ConstantProduct` writes it. Bitwuzla shares
     // equal terms, so the products of `x` by `c`, `-c` and `c · 2^k` built this
@@ -135,6 +104,22 @@ namespace cobra {
             product = tm.mk_term(bitwuzla::Kind::BV_SHL, { product, tm.mk_bv_value_uint64(sort, factor->shift) });
         }
         return factor->negated ? tm.mk_term(bitwuzla::Kind::BV_NEG, { product }) : product;
+    }
+
+    // `x * c` at `width` bits as `encoding` writes it, or nothing where that is the
+    // solver's own multiplier. `related` says whether the question also multiplies `x`
+    // by a constant related to `c`; only kRelated reads it.
+    inline std::optional< bitwuzla::Term > EncodeConstantProduct(
+        bitwuzla::TermManager &tm, const bitwuzla::Term &x, uint64_t c, uint32_t width,
+        ConstantProductEncoding encoding, bool related
+    ) {
+        if (width == 0 || width > 64 || encoding == ConstantProductEncoding::kPlain) {
+            return std::nullopt;
+        }
+        if (encoding == ConstantProductEncoding::kRelated && related) {
+            return SharedConstantProduct(tm, x, c, width);
+        }
+        return ConstantProduct(tm, x, c, width);
     }
 
     // The products of one question, for a translation that sees the whole

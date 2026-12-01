@@ -64,8 +64,11 @@ namespace {
     //   unknown-as-equivalent    z3_settings.unknown_result_mode = kTreatAsEquivalent
     //   strategy=direct|llvm|race
     //   families=semilinear+polynomial+template+bitwise+ghost+lifting
+    //   products=linear|over-products|shared-leaf          constant_product_reading
+    //   product-encoding=plain|dense|related               z3_settings.constant_products
     //   timeout=<ms>  rewrite-level=<n>  max-vars=<n>  min-ast-size=<n>
     //   max-tree-nodes=<n>  max-shared-cuts=<n>  max-recut-nodes=<n>  max-recut-vars=<n>
+    //   max-budget-scale=<n>
     //
     // `verified-sweep`, `verified-boolean` and `verified-conditions` stand for
     // the two together. A test
@@ -154,6 +157,30 @@ namespace {
                 }
                 continue;
             }
+            if (name == "products") {
+                if (value == "linear") {
+                    options.constant_product_reading = cobra::ConstantProductReading::kLinear;
+                } else if (value == "over-products") {
+                    options.constant_product_reading = cobra::ConstantProductReading::kOverProducts;
+                } else if (value == "shared-leaf") {
+                    options.constant_product_reading = cobra::ConstantProductReading::kSharedLeaf;
+                } else {
+                    return Invalid(parameter);
+                }
+                continue;
+            }
+            if (name == "product-encoding") {
+                if (value == "plain") {
+                    options.z3_settings.constant_products = cobra::ConstantProductEncoding::kPlain;
+                } else if (value == "dense") {
+                    options.z3_settings.constant_products = cobra::ConstantProductEncoding::kDense;
+                } else if (value == "related") {
+                    options.z3_settings.constant_products = cobra::ConstantProductEncoding::kRelated;
+                } else {
+                    return Invalid(parameter);
+                }
+                continue;
+            }
             if (name == "families") {
                 auto picked = cobra::TechniqueFamily::kNone;
                 llvm::SmallVector< llvm::StringRef, 6 > names;
@@ -185,6 +212,7 @@ namespace {
                                   .Case("max-shared-cuts", &options.max_shared_cuts)
                                   .Case("max-recut-nodes", &options.max_recut_nodes)
                                   .Case("max-recut-vars", &options.max_recut_vars)
+                                  .Case("max-budget-scale", &options.max_budget_scale)
                                   .Default(nullptr);
             if (field == nullptr) {
                 return Invalid(parameter);

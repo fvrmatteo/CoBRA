@@ -43,6 +43,35 @@ namespace cobra {
         kDyingInstructions,
     };
 
+    // What the pass does with a product by a constant, `mul x, c`, beyond reading
+    // it as the linear term `c * x` it is. How the solver is asked such a product
+    // is `Z3VerificationSettings::constant_products`, a separate choice.
+    enum class ConstantProductReading : uint8_t {
+        // Nothing more: the product is a linear term of `x`.
+        kLinear,
+
+        // The default. A constant factor shared by the products of a sum or of a
+        // `select`'s arms is taken out before anything is collected
+        // (`x * (g * p) + y * (g * q)` is `(x * p + y * q) * g`), and a proof the
+        // solver could not answer, and a comparison read as an equality, are read
+        // again over `w = x * p` for a value read only through products by
+        // constants, one of them odd - a change of variable, one to one because
+        // `p` is invertible.
+        kOverProducts,
+
+        // kOverProducts, and a value multiplied by related constants - `c`, `-c`,
+        // `c * 2^k`, one odd factor `p` up to sign and a power of two - is read
+        // through one product `y = x * p`: before anything is collected the
+        // related products are written as `±(y << k)` (`y` the product the
+        // function computes where one dominates the others, a new one next to
+        // `x` otherwise), and `y` is a leaf of every tree that reads it, as a
+        // product of two values is. A tree over `x * p` and `x * 2p` under
+        // bitwise operators is then a function of one variable, where the linear
+        // reading saw two unrelated products and went on into what `x` is
+        // computed from.
+        kSharedLeaf,
+    };
+
     struct CobraPassOptions
     {
         uint32_t max_vars     = 16;
@@ -335,6 +364,10 @@ namespace cobra {
         // value it multiplies. Each rewrite is the value it replaces on every
         // input. Off by default.
         bool narrow_wide_products = false;
+
+        // What is done with a product by a constant beyond its linear reading
+        // (`ConstantProductReading`). kOverProducts by default.
+        ConstantProductReading constant_product_reading = ConstantProductReading::kOverProducts;
 
         // Hold a turned-down root's fingerprint until every slice, sum group
         // and cut queued from it has decided.

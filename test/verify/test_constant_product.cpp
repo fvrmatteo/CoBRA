@@ -103,3 +103,43 @@ TEST(ConstantProductTest, OppositeProductsShareOneCircuit) {
     const auto b = SharedConstantProduct(tm, x, uint64_t{ 0 } - k, 64);
     EXPECT_EQ(a, tm.mk_term(bitwuzla::Kind::BV_NEG, { b }));
 }
+
+// Each encoding is the product it stands for: kPlain leaves it to the solver's
+// multiplier (no term), kDense writes the non-adjacent form only where it is
+// shorter, and kRelated writes the shared form exactly when the question also
+// multiplies the operand by a related constant.
+TEST(ConstantProductTest, EncodingsAreTheProduct) {
+    for (const uint32_t width : { 8u, 64u }) {
+        for (const uint64_t c : Constants(width)) {
+            for (const auto encoding : { ConstantProductEncoding::kPlain, ConstantProductEncoding::kDense,
+                                         ConstantProductEncoding::kRelated })
+            {
+                for (const bool related : { false, true }) {
+                    bitwuzla::TermManager tm;
+                    const auto sort    = tm.mk_bv_sort(width);
+                    const auto x       = tm.mk_const(sort, "x");
+                    const auto product = tm.mk_term(bitwuzla::Kind::BV_MUL, { x, tm.mk_bv_value_uint64(sort, c) });
+                    const auto encoded = EncodeConstantProduct(tm, x, c, width, encoding, related);
+                    if (encoding == ConstantProductEncoding::kPlain) {
+                        EXPECT_FALSE(encoded.has_value());
+                        continue;
+                    }
+                    if (encoding == ConstantProductEncoding::kDense || !related) {
+                        EXPECT_EQ(encoded.has_value(), ConstantProduct(tm, x, c, width).has_value()) << c;
+                    } else {
+                        ASSERT_TRUE(encoded.has_value());
+                        EXPECT_EQ(*encoded, SharedConstantProduct(tm, x, c, width));
+                    }
+                    if (!encoded) {
+                        continue;
+                    }
+                    bitwuzla::Options options;
+                    options.set(bitwuzla::Option::TIME_LIMIT_PER, 10000);
+                    bitwuzla::Bitwuzla solver(tm, options);
+                    solver.assert_formula(tm.mk_term(bitwuzla::Kind::DISTINCT, { product, *encoded }));
+                    EXPECT_EQ(solver.check_sat(), bitwuzla::Result::UNSAT) << c << " at " << width;
+                }
+            }
+        }
+    }
+}

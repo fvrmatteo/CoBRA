@@ -7,6 +7,7 @@
 #include "MBADetector.h"
 #include "cobra/llvm/CobraStats.h"
 #include "../verify/VerifyCache.h"
+#include "cobra/verify/ProductFactor.h"
 #include "cobra/core/BitWidth.h"
 #include "cobra/core/CompiledExpr.h"
 #include "cobra/core/ExprCost.h"
@@ -48,6 +49,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
@@ -1432,6 +1434,15 @@ namespace cobra {
             tag = mix(tag, options.two_valued_selects ? 1 : 0);
             tag = mix(tag, options.unblock_shared_values ? 1 : 0);
             tag = mix(tag, options.read_bit_intrinsics ? 1 : 0);
+            // The handling of products by constants, mixed in only away from the
+            // defaults: a record written before these settings existed was
+            // written under them, and stays valid.
+            if (options.constant_product_reading != ConstantProductReading::kOverProducts) {
+                tag = mix(tag, 0x50524F44ULL + static_cast< uint64_t >(options.constant_product_reading));
+            }
+            if (options.z3_settings.constant_products != ConstantProductEncoding::kRelated) {
+                tag = mix(tag, 0x454E434FULL + static_cast< uint64_t >(options.z3_settings.constant_products));
+            }
             // What the records mean changes with the pass itself as well as
             // with its settings: a host that keeps `!cobra.mba` on IR it saves
             // and loads again must not read a verdict an older build wrote
@@ -3272,7 +3283,7 @@ namespace cobra {
                 // about two products the solver bit-blasts, which it often
                 // cannot answer: `-(x * -k)` written the long way round against
                 // `x * k`. Over `w = x * p` it is a question about `w` alone.
-                if (z3_result.unknown) {
+                if (z3_result.unknown && options.constant_product_reading != ConstantProductReading::kLinear) {
                     if (auto over = VerifyOverProducts(*proved_ast, *z3_expr, cand.var_names, cand.bitwidth, settings);
                         over.has_value() && !over->unknown)
                     {
@@ -4373,6 +4384,251 @@ namespace cobra {
             return changed;
         }
 
+        // `ConstantProductReading::kSharedLeaf`: the products of one value by
+        // related constants - `x * c`, `x * -c`, `x * (c << k)`, one odd factor `p`
+        // up to sign and a power of two (`FactorOf`, `RelatedFactors`) - written
+        // over one product `y = x * p`, each as `±(y << k)` the way the solver
+        // builds them shared (`SharedConstantProduct`). `y` is the function's own
+        // `x * p` where one dominates every other product of the family, else a
+        // new one right after `x`, which dominates them all; either way it loses
+        // its poison flags, since the products it replaces now read it. The
+        // shared products are marked with `kHeldProductMD`, which the collections
+        // read as leaves (`HeldConstantProducts`). Over `y` a tree that reads
+        // `x * p` and `x * 2p` under bitwise operators is a function of one
+        // variable, where read linearly it holds two unrelated products of `x`
+        // and goes on into what `x` is computed from.
+        //
+        // The writing is for this run's collections only: `Restore` puts every
+        // product it replaced back as it was once the run is over (an optimiser
+        // folds `(y << k)` into a product again anyway, and a pass that rewrote
+        // the function each run would never let the others settle). What stays
+        // is what the run's rewrites read: a new `y` some rewrite uses, and the
+        // flags a used `y` lost.
+        class SharedConstantProducts
+        {
+          public:
+            SharedConstantProducts(llvm::Function &f, const llvm::DominatorTree &dominators)
+                : kind_(f.getContext().getMDKindID(kHeldProductMD)) {
+                struct Member
+                {
+                    llvm::BinaryOperator *product;
+                    ProductFactor factor;
+                };
+                // Products by constants, per value multiplied, in function order.
+                llvm::MapVector< llvm::Value *, llvm::SmallVector< Member, 4 > > products;
+                for (auto &inst : llvm::instructions(f)) {
+                    inst.setMetadata(kind_, nullptr);
+                    auto *mul = llvm::dyn_cast< llvm::BinaryOperator >(&inst);
+                    if (mul == nullptr || mul->getOpcode() != llvm::Instruction::Mul || !mul->getType()->isIntegerTy()
+                        || mul->getType()->getIntegerBitWidth() > 64)
+                    {
+                        continue;
+                    }
+                    const unsigned width = mul->getType()->getIntegerBitWidth();
+                    for (unsigned side = 0; side < 2; ++side) {
+                        const auto *constant = llvm::dyn_cast< llvm::ConstantInt >(mul->getOperand(side));
+                        auto *operand        = mul->getOperand(1 - side);
+                        if (constant == nullptr || llvm::isa< llvm::Constant >(operand)) {
+                            continue;
+                        }
+                        if (const auto factor = FactorOf(constant->getZExtValue(), width); factor && factor->odd != 1) {
+                            products[operand].push_back({ mul, *factor });
+                        }
+                        break;
+                    }
+                }
+                // Replaced products are erased once every family is done: a product
+                // may itself be the value another family multiplies, and stays a
+                // valid key until then.
+                llvm::SmallVector< llvm::Instruction *, 8 > dead;
+                for (auto &[operand, all] : products) {
+                    // What still multiplies this value: a family met earlier may have
+                    // replaced the value itself.
+                    llvm::SmallVector< Member, 4 > members;
+                    for (const auto &member : all) {
+                        if (!llvm::is_contained(dead, member.product)
+                            && llvm::is_contained(member.product->operands(), operand))
+                        {
+                            members.push_back(member);
+                        }
+                    }
+                    if (members.size() < 2 || llvm::is_contained(dead, operand)) {
+                        continue;
+                    }
+                    // One family per odd factor.
+                    llvm::SmallVector< uint64_t, 4 > odds;
+                    for (const auto &member : members) {
+                        if (!llvm::is_contained(odds, member.factor.odd)) {
+                            odds.push_back(member.factor.odd);
+                        }
+                    }
+                    for (const uint64_t odd : odds) {
+                        llvm::SmallVector< Member, 4 > family;
+                        for (const auto &member : members) {
+                            if (member.factor.odd == odd) {
+                                family.push_back(member);
+                            }
+                        }
+                        const bool related = llvm::any_of(family, [&](const Member &a) {
+                            return llvm::any_of(family, [&](const Member &b) {
+                                return a.factor.shift != b.factor.shift || a.factor.negated != b.factor.negated;
+                            });
+                        });
+                        if (!related) {
+                            continue;
+                        }
+                        llvm::BinaryOperator *shared = nullptr;
+                        for (const auto &member : family) {
+                            if (member.factor.shift == 0 && !member.factor.negated
+                                && llvm::all_of(family, [&](const Member &other) {
+                                       return other.product == member.product
+                                           || dominators.dominates(member.product, other.product);
+                                   }))
+                            {
+                                shared = member.product;
+                                break;
+                            }
+                        }
+                        if (shared != nullptr) {
+                            reused_.push_back({ shared, shared->hasNoSignedWrap(), shared->hasNoUnsignedWrap() });
+                            shared->dropPoisonGeneratingFlags();
+                        } else {
+                            std::optional< llvm::BasicBlock::iterator > at;
+                            if (auto *def = llvm::dyn_cast< llvm::Instruction >(operand)) {
+                                at = def->getInsertionPointAfterDef();
+                            } else if (llvm::isa< llvm::Argument >(operand)) {
+                                at = f.getEntryBlock().getFirstInsertionPt();
+                            }
+                            if (!at) {
+                                continue;
+                            }
+                            llvm::IRBuilder<> builder((*at)->getParent(), *at);
+                            shared = llvm::cast< llvm::BinaryOperator >(builder.CreateMul(
+                                operand, llvm::ConstantInt::get(operand->getType(), odd), "cobra.product"
+                            ));
+                            created_.emplace_back(shared);
+                        }
+                        for (const auto &member : family) {
+                            if (member.product == shared) {
+                                continue;
+                            }
+                            if (member.factor.shift == 0 && !member.factor.negated) {
+                                // The same product computed twice: it is `y`, for good.
+                                member.product->replaceAllUsesWith(shared);
+                                dead.push_back(member.product);
+                                merged_ = true;
+                                continue;
+                            }
+                            llvm::IRBuilder<> builder(member.product);
+                            llvm::Value *value = shared;
+                            if (member.factor.shift != 0) {
+                                value = builder.CreateShl(value, member.factor.shift, "cobra.product");
+                            }
+                            if (member.factor.negated) {
+                                value = builder.CreateNeg(value, "cobra.product");
+                            }
+                            Replaced record{ value, member.product->getOperand(0), member.product->getOperand(1),
+                                             member.product->hasNoSignedWrap(), member.product->hasNoUnsignedWrap(),
+                                             {} };
+                            member.product->getAllMetadata(record.metadata);
+                            member.product->replaceAllUsesWith(value);
+                            value->takeName(member.product);
+                            dead.push_back(member.product);
+                            replaced_.push_back(std::move(record));
+                        }
+                        shared->setMetadata(kind_, llvm::MDNode::get(f.getContext(), {}));
+                    }
+                }
+                for (auto *product : dead) {
+                    product->eraseFromParent();
+                }
+            }
+
+            // Whether the function was written over shared products at all.
+            bool Any() const { return !replaced_.empty() || merged_; }
+
+            // Whether a duplicate product was merged into its family's `y`: a
+            // change that stays.
+            bool Merged() const { return merged_; }
+
+            unsigned Kind() const { return kind_; }
+
+            // Every replaced product back as it was, a new `y` nothing reads
+            // removed, every mark removed, and - when the run rewrote nothing -
+            // the flags a reused `y` lost given back: the function is then the
+            // one the run was given.
+            void Restore(llvm::Function &f, bool rewritten) {
+                for (auto &record : replaced_) {
+                    auto *value = llvm::dyn_cast_or_null< llvm::Instruction >(static_cast< llvm::Value * >(record.value));
+                    llvm::Value *left  = record.left;
+                    llvm::Value *right = record.right;
+                    // Gone: its readers were rewritten. Or what it multiplied is
+                    // gone, and it reads as the shared product's replacement.
+                    if (value == nullptr || left == nullptr || right == nullptr) {
+                        continue;
+                    }
+                    if (value->use_empty()) {
+                        llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
+                        continue;
+                    }
+                    llvm::IRBuilder<> builder(value);
+                    llvm::Value *rebuilt = builder.CreateMul(left, right);
+                    if (auto *product = llvm::dyn_cast< llvm::BinaryOperator >(rebuilt)) {
+                        product->setHasNoSignedWrap(record.nsw);
+                        product->setHasNoUnsignedWrap(record.nuw);
+                        for (const auto &[kind, node] : record.metadata) {
+                            product->setMetadata(kind, node);
+                        }
+                        product->takeName(value);
+                    }
+                    value->replaceAllUsesWith(rebuilt);
+                    llvm::RecursivelyDeleteTriviallyDeadInstructions(value);
+                }
+                for (auto &handle : created_) {
+                    if (auto *product = llvm::dyn_cast_or_null< llvm::Instruction >(static_cast< llvm::Value * >(handle));
+                        product != nullptr && product->use_empty())
+                    {
+                        product->eraseFromParent();
+                    }
+                }
+                if (!rewritten) {
+                    for (auto &[handle, nsw, nuw] : reused_) {
+                        if (auto *product = llvm::dyn_cast_or_null< llvm::BinaryOperator >(
+                                static_cast< llvm::Value * >(handle)
+                            ))
+                        {
+                            product->setHasNoSignedWrap(nsw);
+                            product->setHasNoUnsignedWrap(nuw);
+                        }
+                    }
+                }
+                for (auto &inst : llvm::instructions(f)) {
+                    inst.setMetadata(kind_, nullptr);
+                }
+            }
+
+          private:
+            struct Replaced
+            {
+                // What the product reads as for the run: deletion is tracked,
+                // a replacement is not (a rewrite of it is the run's own).
+                llvm::WeakVH value;
+                // What it multiplied, followed through a rewrite of it (the same
+                // value).
+                llvm::WeakTrackingVH left;
+                llvm::WeakTrackingVH right;
+                bool nsw;
+                bool nuw;
+                llvm::SmallVector< std::pair< unsigned, llvm::MDNode * >, 4 > metadata;
+            };
+
+            unsigned kind_;
+            std::vector< Replaced > replaced_;
+            std::vector< llvm::WeakVH > created_;
+            std::vector< std::tuple< llvm::WeakVH, bool, bool > > reused_;
+            bool merged_ = false;
+        };
+
         // An extension of a bitwise operation of a narrow value and a constant,
         // where the same extension of the value itself is already computed:
         // `sext(b ^ k)` is `sext(b) ^ sext(k)`, and likewise for `and` and `or`,
@@ -5137,7 +5393,7 @@ namespace cobra {
             if (direct.equivalent && !direct.unknown) {
                 return true;
             }
-            if (!direct.unknown) {
+            if (!direct.unknown || options.constant_product_reading == ConstantProductReading::kLinear) {
                 return false;
             }
             const auto proof = VerifyOverProducts(lhs, rhs, var_names, bitwidth, options.z3_settings);
@@ -5911,7 +6167,9 @@ namespace cobra {
                 // for a `v` the tree over `m` holds, which no constant of the tree
                 // over `x` is, and the question over `m` holds no product. The
                 // comparison is then written over `m` where the tree computes it.
-                if (const auto products = ProductVariables(*condition, 1);
+                if (const auto products = options.constant_product_reading == ConstantProductReading::kLinear
+                        ? std::vector< ProductVariable >{}
+                        : ProductVariables(*condition, 1);
                     !products.empty() && leaf_width == bw && bw <= 64)
                 {
                     const uint64_t factor  = products.front().factor;
@@ -6445,7 +6703,8 @@ namespace cobra {
         // Before anything reads the function: the rewrite changes no block.
         const bool armed   = ReadArmsUnderTheirCondition(f, options_.unblock_shared_values);
         const bool widened = WidenExtendedBitwise(f, options_.unblock_shared_values);
-        const bool hoisted = HoistConstantFactors(f, options_.unblock_shared_values);
+        const bool hoisted = options_.constant_product_reading != ConstantProductReading::kLinear
+            && HoistConstantFactors(f, options_.unblock_shared_values);
         const bool narrowed = NarrowWideProducts(f, options_.narrow_wide_products);
         if (armed || widened || hoisted || narrowed) {
             changed = true;
@@ -6453,6 +6712,35 @@ namespace cobra {
             kept.preserveSet< llvm::CFGAnalyses >();
             AM.invalidate(f, kept);
         }
+        // `kSharedLeaf`: the products of a value by related constants written over
+        // one product, which every collection of this run reads as a leaf, and
+        // put back however the run ends (`SharedConstantProducts::Restore`). The
+        // run reports a change only for what it rewrote; the analyses are
+        // invalidated here and again at the end, since the products were swapped
+        // for others of the same value.
+        std::optional< SharedConstantProducts > shared_products;
+        if (options_.constant_product_reading == ConstantProductReading::kSharedLeaf) {
+            shared_products.emplace(f, AM.getResult< llvm::DominatorTreeAnalysis >(f));
+            if (!shared_products->Any()) {
+                shared_products.reset();
+            }
+        }
+        const auto invalidate_instructions = [&] {
+            llvm::PreservedAnalyses kept;
+            kept.preserveSet< llvm::CFGAnalyses >();
+            AM.invalidate(f, kept);
+        };
+        if (shared_products) {
+            changed = changed || shared_products->Merged();
+            invalidate_instructions();
+        }
+        const HeldConstantProducts held_products(shared_products ? shared_products->Kind() : 0);
+        const auto restore_products = llvm::make_scope_exit([&] {
+            if (shared_products) {
+                shared_products->Restore(f, changed);
+                invalidate_instructions();
+            }
+        });
 
         // `real_inputs_only`: every root read over its real inputs, then the
         // readings of what the rewrites left, as at the end of a run below.

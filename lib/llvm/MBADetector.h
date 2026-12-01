@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
@@ -416,6 +417,28 @@ namespace cobra {
 
       private:
         bool previous_;
+    };
+
+    // The metadata that marks a shared product of a value multiplied by related
+    // constants (`ConstantProductReading::kSharedLeaf`).
+    inline constexpr const char *kHeldProductMD = "cobra.product";
+
+    // While one is alive on this thread with a kind other than zero, every
+    // instruction carrying metadata of that kind (`kHeldProductMD`) is a leaf
+    // wherever a collection meets it below its root. Metadata rather than a set
+    // of values: a product the run erases takes its mark with it, and an
+    // instruction made later at its address is not mistaken for it.
+    class HeldConstantProducts
+    {
+      public:
+        explicit HeldConstantProducts(unsigned kind);
+        ~HeldConstantProducts();
+
+        HeldConstantProducts(const HeldConstantProducts &)            = delete;
+        HeldConstantProducts &operator=(const HeldConstantProducts &) = delete;
+
+      private:
+        unsigned previous_;
     };
 
     // The root of `cand`, read again under the bits some of its readers

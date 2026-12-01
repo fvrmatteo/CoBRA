@@ -1,6 +1,8 @@
 #include "cobra/core/Expr.h"
 #include "cobra/verify/Z3Verifier.h"
 #include <gtest/gtest.h>
+#include <memory>
+#include <utility>
 
 using namespace cobra;
 
@@ -193,6 +195,56 @@ TEST(Z3VerifierTest, ShiftByWidthOrMoreIsZero) {
 // constant (0x3FFFFFFFFFFFFFFE, 61 bits set): it is `x ^ k`. Bit-blasted as an adder per set
 // bit, the product leaves the question unanswered whatever the budget; written as the shifts
 // its non-adjacent form names, `(x << 62) - (x << 1)`, it is answered at once.
+namespace {
+
+    // The tree of `DenseConstantProductProved`, and the `x ^ k` it is.
+    std::pair< std::unique_ptr< Expr >, std::unique_ptr< Expr > > DenseProductTree() {
+        const auto x   = [] { return Expr::Variable(0); };
+        const auto k   = [](uint64_t v) { return Expr::Constant(v); };
+        const auto sub = [](std::unique_ptr< Expr > a, std::unique_ptr< Expr > b) {
+            return Expr::Add(std::move(a), Expr::Negate(std::move(b)));
+        };
+        auto masked = Expr::BitwiseAnd(x(), k(3829533694005038248ULL));
+        auto low    = Expr::BitwiseXor(CloneExpr(*masked), k(2379048531182044168ULL));
+        auto high   = Expr::BitwiseXor(std::move(masked), k(static_cast< uint64_t >(-2379048531182044169LL)));
+        auto other  = Expr::BitwiseXor(Expr::BitwiseAnd(x(), k(782152324422349655ULL)), k(183029263056802305ULL));
+        auto scaled = Expr::Add(
+            sub(Expr::Mul(CloneExpr(*low), k(4611686018427387902ULL)), std::move(other)), k(4611686018427387902ULL)
+        );
+        auto carry = sub(
+            Expr::Add(Expr::BitwiseAnd(x(), k(static_cast< uint64_t >(-4012562957061840554LL))), k(183029263056802306ULL)),
+            Expr::BitwiseAnd(x(), k(183029263056802305ULL))
+        );
+        auto doubled  = Expr::Add(Expr::Mul(CloneExpr(*low), k(2)), std::move(carry));
+        auto original = sub(
+            Expr::BitwiseAnd(std::move(scaled), std::move(low)), Expr::BitwiseAnd(std::move(doubled), std::move(high))
+        );
+        return { std::move(original), Expr::BitwiseXor(x(), k(static_cast< uint64_t >(-2562077794238846474LL))) };
+    }
+
+} // namespace
+
+// Both encodings that write the dense product as its non-adjacent form prove the
+// tree; the answer never depends on the encoding, only whether there is one in
+// time: under kPlain an answer, if any comes, is the same.
+TEST(Z3VerifierTest, DenseConstantProductUnderEachEncoding) {
+    for (const auto encoding : { ConstantProductEncoding::kPlain, ConstantProductEncoding::kDense,
+                                 ConstantProductEncoding::kRelated })
+    {
+        auto [original, simplified] = DenseProductTree();
+        Z3VerificationSettings settings;
+        settings.timeout_ms        = encoding == ConstantProductEncoding::kPlain ? 500 : 2000;
+        settings.constant_products = encoding;
+        const auto result = Z3VerifyExprs(*original, *simplified, { "x" }, 64, settings);
+        if (encoding == ConstantProductEncoding::kPlain) {
+            EXPECT_TRUE(result.unknown || result.equivalent);
+        } else {
+            EXPECT_TRUE(result.equivalent) << static_cast< int >(encoding);
+            EXPECT_FALSE(result.unknown) << static_cast< int >(encoding);
+        }
+    }
+}
+
 TEST(Z3VerifierTest, DenseConstantProductProved) {
     const auto x   = [] { return Expr::Variable(0); };
     const auto k   = [](uint64_t v) { return Expr::Constant(v); };
@@ -263,6 +315,31 @@ TEST(Z3VerifierTest, ZeroTestOverOppositeProductsProved) {
 
 // Sharing the product changes the circuit, not the question: a wrong root is
 // still refuted.
+// Every encoding answers the zero test the same way when it answers: only
+// kRelated, which builds the two products on one, is asked to answer in time.
+TEST(Z3VerifierTest, ZeroTestOverOppositeProductsUnderEachEncoding) {
+    const uint64_t k = 1099511628211ULL;
+    const uint64_t d = 358500389574113596ULL;
+    for (const auto encoding : { ConstantProductEncoding::kPlain, ConstantProductEncoding::kDense,
+                                 ConstantProductEncoding::kRelated })
+    {
+        for (const uint64_t offset : { uint64_t{ 0 }, uint64_t{ 1 } }) {
+            auto original   = ZeroTestOverOppositeProducts(k, d);
+            auto simplified = Expr::CmpEq(Expr::Variable(0), Expr::Constant(d * OddInverse(k) + offset));
+            Z3VerificationSettings settings;
+            settings.timeout_ms        = encoding == ConstantProductEncoding::kRelated ? 2000 : 300;
+            settings.constant_products = encoding;
+            const auto result = Z3VerifyExprs(*original, *simplified, { "x" }, 64, settings);
+            if (!result.unknown) {
+                EXPECT_EQ(result.equivalent, offset == 0) << static_cast< int >(encoding);
+            }
+            if (encoding == ConstantProductEncoding::kRelated) {
+                EXPECT_FALSE(result.unknown);
+            }
+        }
+    }
+}
+
 TEST(Z3VerifierTest, ZeroTestOverOppositeProductsWrongRootRefuted) {
     const uint64_t k = 1099511628211ULL;
     const uint64_t d = 358500389574113596ULL;

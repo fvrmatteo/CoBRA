@@ -18,6 +18,16 @@ namespace cobra {
     // or both at once on two threads, taking the first definite answer.
     enum class SmtStrategy : uint8_t { kDirect, kLLVM, kRace };
 
+    // How a product by a constant is written for the solver (cobra/verify/ConstantProduct.h).
+    // The value is the same in every encoding; only the circuit the solver bit-blasts changes.
+    //
+    //  - kPlain: the solver's own multiplier, `x * c`.
+    //  - kDense: the signed shifts the non-adjacent form of `c` names, when that form has
+    //    fewer digits than `c` has set bits (`ConstantProduct`); a multiplier otherwise.
+    //  - kRelated: kDense, and the products of one value by related constants - `c`, `-c`,
+    //    `c * 2^k` - built on one shared product (`SharedConstantProduct`).
+    enum class ConstantProductEncoding : uint8_t { kPlain, kDense, kRelated };
+
     struct Z3VerificationSettings
     {
         uint32_t timeout_ms                     = 500;
@@ -41,6 +51,9 @@ namespace cobra {
         // millisecond's head start found none, and the sweep then spent the whole
         // budget on each. 150 ms finds them all.
         uint32_t sweep_head_start_ms = 150;
+        // How products by constants are written for the solver, in every question
+        // asked under these settings: an expression's, an LLVM function's.
+        ConstantProductEncoding constant_products = ConstantProductEncoding::kRelated;
     };
 
     struct Z3VerifyResult

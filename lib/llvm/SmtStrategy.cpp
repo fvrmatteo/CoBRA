@@ -382,9 +382,10 @@ namespace cobra {
         {
           public:
             Translation(
-                bitwuzla::TermManager &terms, const std::unordered_map< const llvm::Value *, Term > &arguments
+                bitwuzla::TermManager &terms, const std::unordered_map< const llvm::Value *, Term > &arguments,
+                ConstantProductEncoding products
             )
-                : terms_(terms), values_(arguments) {}
+                : terms_(terms), values_(arguments), products_(products) {}
 
             // `value` is `term` wherever it is read.
             void Bind(const llvm::Value *value, Term term) { values_.insert_or_assign(value, std::move(term)); }
@@ -436,11 +437,11 @@ namespace cobra {
                         // with the value's products by related constants (cobra/verify/ConstantProduct.h).
                         for (unsigned side = 0; side < 2 && width <= 64; ++side) {
                             if (const auto *factor = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(side))) {
-                                if (HasRelatedProduct(*inst->getOperand(1 - side), *inst, factor->getZExtValue(), width)) {
-                                    return SharedConstantProduct(terms_, op(1 - side), factor->getZExtValue(), width);
-                                }
+                                const uint64_t k = factor->getZExtValue();
+                                const bool related = products_ == ConstantProductEncoding::kRelated
+                                    && HasRelatedProduct(*inst->getOperand(1 - side), *inst, k, width);
                                 if (auto product =
-                                        ConstantProduct(terms_, op(1 - side), factor->getZExtValue(), width))
+                                        EncodeConstantProduct(terms_, op(1 - side), k, width, products_, related))
                                 {
                                     return *product;
                                 }
@@ -612,6 +613,7 @@ namespace cobra {
 
             bitwuzla::TermManager &terms_;
             std::unordered_map< const llvm::Value *, Term > values_;
+            ConstantProductEncoding products_;
         };
 
         enum class Answer : uint8_t { kEqual, kDiffer, kUnknown, kUntranslatable };
@@ -715,7 +717,7 @@ namespace cobra {
             }
             Term question;
             try {
-                Translation translation(terms, arguments);
+                Translation translation(terms, arguments, settings.constant_products);
                 question = terms.mk_term(
                     Kind::EQUAL, { translation.Translate(returned), terms.mk_bv_one(terms.mk_bv_sort(1)) }
                 );
@@ -1273,7 +1275,7 @@ namespace cobra {
         }
         Term question;
         try {
-            Translation translation(terms, arguments);
+            Translation translation(terms, arguments, settings.constant_products);
             question = terms.mk_term(Kind::EQUAL, { translation.Translate(returned), terms.mk_bv_one(terms.mk_bv_sort(1)) });
         } catch (const Untranslatable &) {
             return Result(Answer::kUntranslatable, false, settings);

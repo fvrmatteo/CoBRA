@@ -39,18 +39,19 @@ namespace cobra {
         bitwuzla::Term BuildSmtExpr(
             bitwuzla::TermManager &tm, const Expr &expr,
             const std::vector< bitwuzla::Term > &var_terms, uint32_t bitwidth,
-            ConstantProducts *products = nullptr
+            ConstantProducts *products = nullptr,
+            ConstantProductEncoding encoding = ConstantProductEncoding::kRelated
         ) {
             const auto kBinary = [&](bitwuzla::Kind kind) {
                 return tm.mk_term(
                     kind,
-                    { BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products),
-                      BuildSmtExpr(tm, *expr.children[1], var_terms, bitwidth, products) }
+                    { BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products, encoding),
+                      BuildSmtExpr(tm, *expr.children[1], var_terms, bitwidth, products, encoding) }
                 );
             };
             const auto kUnary = [&](bitwuzla::Kind kind) {
                 return tm.mk_term(
-                    kind, { BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products) }
+                    kind, { BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products, encoding) }
                 );
             };
 
@@ -66,15 +67,16 @@ namespace cobra {
                     for (unsigned side = 0; side < 2; ++side) {
                         if (expr.children[side]->kind == Expr::Kind::kConstant) {
                             const auto operand =
-                                BuildSmtExpr(tm, *expr.children[1 - side], var_terms, bitwidth, products);
+                                BuildSmtExpr(tm, *expr.children[1 - side], var_terms, bitwidth, products, encoding);
                             const uint64_t factor = expr.children[side]->constant_val;
                             if (products != nullptr) {
                                 products->Note(operand, factor, bitwidth);
-                                if (products->Shared(operand, factor, bitwidth)) {
-                                    return SharedConstantProduct(tm, operand, factor, bitwidth);
-                                }
                             }
-                            if (auto product = ConstantProduct(tm, operand, factor, bitwidth)) {
+                            if (auto product = EncodeConstantProduct(
+                                    tm, operand, factor, bitwidth, encoding,
+                                    products != nullptr && products->Shared(operand, factor, bitwidth)
+                                ))
+                            {
                                 return *product;
                             }
                         }
@@ -101,8 +103,8 @@ namespace cobra {
                                                             : bitwuzla::Kind::BV_SLT);
                     auto cmp         = tm.mk_term(
                         kKind,
-                        { BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products),
-                                  BuildSmtExpr(tm, *expr.children[1], var_terms, bitwidth, products) }
+                        { BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products, encoding),
+                                  BuildSmtExpr(tm, *expr.children[1], var_terms, bitwidth, products, encoding) }
                     );
                     return tm.mk_term(
                         bitwuzla::Kind::ITE,
@@ -117,7 +119,7 @@ namespace cobra {
                     if (expr.constant_val >= bitwidth) {
                         return BvValue(tm, bitwidth, 0);
                     }
-                    auto operand = BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products);
+                    auto operand = BuildSmtExpr(tm, *expr.children[0], var_terms, bitwidth, products, encoding);
                     auto amount  = BvValue(tm, bitwidth, expr.constant_val);
                     return tm.mk_term(bitwuzla::Kind::BV_SHR, { operand, amount });
                 }
@@ -132,7 +134,8 @@ namespace cobra {
         bitwuzla::Term BuildOriginalFromCoeffs(
             bitwuzla::TermManager &tm, const std::vector< uint64_t > &coeffs,
             const std::vector< bitwuzla::Term > &var_terms, uint32_t num_vars, uint32_t bitwidth,
-            ConstantProducts *products = nullptr
+            ConstantProducts *products = nullptr,
+            ConstantProductEncoding encoding = ConstantProductEncoding::kRelated
         ) {
             auto result = BvValue(tm, bitwidth, coeffs[0]);
 
@@ -161,10 +164,11 @@ namespace cobra {
                 if (products != nullptr) {
                     products->Note(product, coeffs[i], bitwidth);
                 }
-                auto term = products != nullptr && products->Shared(product, coeffs[i], bitwidth)
-                    ? SharedConstantProduct(tm, product, coeffs[i], bitwidth)
-                    : ConstantProduct(tm, product, coeffs[i], bitwidth)
-                          .value_or(tm.mk_term(bitwuzla::Kind::BV_MUL, { coeff, product }));
+                auto term = EncodeConstantProduct(
+                                tm, product, coeffs[i], bitwidth, encoding,
+                                products != nullptr && products->Shared(product, coeffs[i], bitwidth)
+                )
+                                .value_or(tm.mk_term(bitwuzla::Kind::BV_MUL, { coeff, product }));
                 result     = tm.mk_term(bitwuzla::Kind::BV_ADD, { result, term });
             }
             return result;
@@ -313,13 +317,14 @@ namespace cobra {
 
         // Built once more, products of one value by related constants shared,
         // when the first build met any (cobra/verify/ConstantProduct.h).
+        const auto encoding = settings.constant_products;
         ConstantProducts products;
-        auto original = BuildOriginalFromCoeffs(tm, cob_coeffs, var_terms, num_vars, bitwidth, &products);
-        auto simpl    = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products);
-        if (products.Related()) {
+        auto original = BuildOriginalFromCoeffs(tm, cob_coeffs, var_terms, num_vars, bitwidth, &products, encoding);
+        auto simpl    = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products, encoding);
+        if (encoding == ConstantProductEncoding::kRelated && products.Related()) {
             products.Share();
-            original = BuildOriginalFromCoeffs(tm, cob_coeffs, var_terms, num_vars, bitwidth, &products);
-            simpl    = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products);
+            original = BuildOriginalFromCoeffs(tm, cob_coeffs, var_terms, num_vars, bitwidth, &products, encoding);
+            simpl    = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products, encoding);
         }
 
         return Cache().Insert(
@@ -343,13 +348,14 @@ namespace cobra {
         bitwuzla::TermManager tm;
         auto var_terms = MakeVars(tm, var_names, var_names.size(), bitwidth);
 
+        const auto encoding = settings.constant_products;
         ConstantProducts products;
-        auto lhs = BuildSmtExpr(tm, original, var_terms, bitwidth, &products);
-        auto rhs = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products);
-        if (products.Related()) {
+        auto lhs = BuildSmtExpr(tm, original, var_terms, bitwidth, &products, encoding);
+        auto rhs = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products, encoding);
+        if (encoding == ConstantProductEncoding::kRelated && products.Related()) {
             products.Share();
-            lhs = BuildSmtExpr(tm, original, var_terms, bitwidth, &products);
-            rhs = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products);
+            lhs = BuildSmtExpr(tm, original, var_terms, bitwidth, &products, encoding);
+            rhs = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products, encoding);
         }
 
         return Cache().Insert(

@@ -277,6 +277,8 @@ namespace cobra {
         thread_local bool shared_cut_of_wide_roots = false;
         // Set by `DominatingCutOfWideRoots`.
         thread_local bool dominating_cut_of_wide_roots = false;
+        // Set by `HeldConstantProducts`: the metadata kind of a held product, or 0.
+        thread_local unsigned held_product_kind = 0;
 
         // The value of `tree` nearest the leaves that every path from `root` to them
         // passes through - an instruction of the tree other than the root - or null. A
@@ -1285,7 +1287,11 @@ namespace cobra {
                     continue;
                 }
 
-                if (opaque != nullptr && v != root && opaque->contains(v)) {
+                if (v != root
+                    && ((opaque != nullptr && opaque->contains(v))
+                        || (held_product_kind != 0 && inst != nullptr && inst->hasMetadataOtherThanDebugLoc()
+                            && inst->getMetadata(held_product_kind) != nullptr)))
+                {
                     if (std::find(leaves.begin(), leaves.end(), v) == leaves.end()) {
                         leaves.push_back(v);
                     }
@@ -3822,6 +3828,12 @@ namespace cobra {
     BitIntrinsicsRead::~BitIntrinsicsRead() { bit_intrinsics_read = previous_; }
 
     SharedValuesRead::~SharedValuesRead() { shared_values_read = previous_; }
+
+    HeldConstantProducts::HeldConstantProducts(unsigned kind) : previous_(held_product_kind) {
+        held_product_kind = kind;
+    }
+
+    HeldConstantProducts::~HeldConstantProducts() { held_product_kind = previous_; }
 
     DominatingCutOfWideRoots::DominatingCutOfWideRoots(bool on) : previous_(dominating_cut_of_wide_roots) {
         dominating_cut_of_wide_roots = on;
