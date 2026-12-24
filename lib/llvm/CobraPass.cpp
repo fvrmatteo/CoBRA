@@ -56,6 +56,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <array>
 #include <bit>
@@ -3797,6 +3798,12 @@ namespace cobra {
                 const std::string &key, const MBACandidate &cand, const CobraPassOptions &options,
                 uint32_t budget, uint64_t run
             ) {
+                {
+                    const std::lock_guard< std::mutex > lock(mutex_);
+                    if (by_key_.contains(key)) {
+                        return false;
+                    }
+                }
                 auto task      = std::make_shared< Task >();
                 task->key      = key;
                 task->run      = run;
@@ -3842,6 +3849,7 @@ namespace cobra {
                 if (!by_key_.try_emplace(key, task).second) {
                     return false;
                 }
+                in_flight_.store(by_key_.size(), std::memory_order_relaxed);
                 queue_.push_back(std::move(task));
                 work_.notify_one();
                 return true;
@@ -3852,6 +3860,9 @@ namespace cobra {
             // loop solves it itself. True when a worker's answer is in the
             // outcome cache.
             bool Settle(const std::string &key, CobraStatistics &stats) {
+                if (in_flight_.load(std::memory_order_relaxed) == 0) {
+                    return false;
+                }
                 std::unique_lock< std::mutex > lock(mutex_);
                 auto found = by_key_.find(key);
                 if (found == by_key_.end()) {
@@ -3859,6 +3870,7 @@ namespace cobra {
                 }
                 auto task = found->second;
                 by_key_.erase(found);
+                in_flight_.store(by_key_.size(), std::memory_order_relaxed);
                 if (task->state == Task::kPending) {
                     task->state = Task::kWithdrawn;
                     ++stats.background_withdrawn;
@@ -3877,6 +3889,9 @@ namespace cobra {
             // withdrawn, so the workers do not spend time on it and `Drain`
             // does not wait for it. One already running is left to finish.
             void Withdraw(const std::string &key, CobraStatistics &stats) {
+                if (in_flight_.load(std::memory_order_relaxed) == 0) {
+                    return;
+                }
                 const std::lock_guard< std::mutex > lock(mutex_);
                 auto found = by_key_.find(key);
                 if (found == by_key_.end() || found->second->state != Task::kPending) {
@@ -3884,6 +3899,7 @@ namespace cobra {
                 }
                 found->second->state = Task::kWithdrawn;
                 by_key_.erase(found);
+                in_flight_.store(by_key_.size(), std::memory_order_relaxed);
                 ++stats.background_withdrawn_unneeded;
             }
 
@@ -3905,6 +3921,7 @@ namespace cobra {
                     return true;
                 });
                 std::erase_if(by_key_, [&](const auto &entry) { return entry.second->run == run; });
+                in_flight_.store(by_key_.size(), std::memory_order_relaxed);
                 const auto begin = std::chrono::steady_clock::now();
                 done_.wait(lock, [&] { return running_by_run_[run] == 0; });
                 running_by_run_.erase(run);
@@ -4068,6 +4085,7 @@ namespace cobra {
             std::condition_variable done_;
             std::deque< std::shared_ptr< Task > > queue_;
             std::unordered_map< std::string, std::shared_ptr< Task > > by_key_;
+            std::atomic< size_t > in_flight_{ 0 };
             std::vector< pthread_t > workers_;
             unsigned running_ = 0;
             uint64_t last_run_ = 0;
@@ -6505,9 +6523,11 @@ namespace cobra {
         auto &speculation    = Speculation::Instance();
         const uint64_t run_id = speculation.Enabled() ? speculation.BeginRun() : 0;
         std::vector< std::string > keys;
-        const auto queue_key = [&](const MBACandidate &queued) {
+        const auto queue_key = [&](const MBACandidate &queued, bool speculate) {
             keys.push_back(CandidateKey(queued, options_));
-            if (speculation.Enabled() && queued.expr != nullptr && !cache.Find(keys.back()).has_value()) {
+            if (speculate && speculation.Enabled() && queued.expr != nullptr
+                && !cache.Find(keys.back()).has_value())
+            {
                 const uint32_t budget = Budget(queued, options_);
                 if (speculation.Submit(keys.back(), queued, options_, budget, run_id)) {
                     ++stats.background_submitted;
@@ -6515,7 +6535,7 @@ namespace cobra {
             }
         };
         for (const auto &detected : candidates) {
-            queue_key(detected);
+            queue_key(detected, true);
         }
 
         // Rejected candidates put their inner roots back on the queue, so an
@@ -6938,7 +6958,7 @@ namespace cobra {
                 stats.inner_nanoseconds += since(inner_begin);
                 for (auto &cut : slices) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSlice);
                         if (options_.retry_undecided_roots) {
@@ -6949,7 +6969,7 @@ namespace cobra {
                 }
                 for (auto &cut : groups) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSumGroup);
                         if (options_.retry_undecided_roots) {
@@ -6960,7 +6980,7 @@ namespace cobra {
                 }
                 for (auto &cut : boolean) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBooleanCut);
                         if (options_.retry_undecided_roots) {
@@ -6971,7 +6991,7 @@ namespace cobra {
                 }
                 for (auto &cut : boundary) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBoundaryCut);
                         if (options_.retry_undecided_roots) {
@@ -6982,7 +7002,7 @@ namespace cobra {
                 }
                 for (auto &cut : shared) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSharedCut);
                         if (options_.retry_undecided_roots) {
@@ -6993,7 +7013,7 @@ namespace cobra {
                 }
                 for (auto &cut : shifted) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBoundaryCut);
                         if (options_.retry_undecided_roots) {
@@ -7004,7 +7024,7 @@ namespace cobra {
                 }
                 for (auto &cut : readers) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBoundaryCut);
                         if (options_.retry_undecided_roots) {
@@ -7015,7 +7035,7 @@ namespace cobra {
                 }
                 for (auto &cut : extension) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
+                        queue_key(cut, false);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSharedCut);
                         if (options_.retry_undecided_roots) {
@@ -7026,7 +7046,7 @@ namespace cobra {
                 }
                 for (auto &recut : recuts) {
                     if (attempted.insert({ recut.root, recut.node_limit }).second) {
-                        queue_key(recut);
+                        queue_key(recut, false);
                         candidates.push_back(std::move(recut));
                         origins.push_back(CandidateOrigin::kRecut);
                         if (options_.retry_undecided_roots) {
@@ -7037,7 +7057,7 @@ namespace cobra {
                 }
                 for (auto &inner : inners) {
                     if (attempted.insert({ inner.root, inner.node_limit }).second) {
-                        queue_key(inner);
+                        queue_key(inner, true);
                         candidates.push_back(std::move(inner));
                         origins.push_back(CandidateOrigin::kInnerRoot);
                         ++stats.requeued;
@@ -8132,7 +8152,7 @@ namespace cobra {
                         if (DetectDebug()) {
                             llvm::errs() << "cobra: queued again over a constant it reads" << *root << "\n";
                         }
-                        queue_key(*fresh);
+                        queue_key(*fresh, true);
                         candidates.push_back(std::move(*fresh));
                         origins.push_back(CandidateOrigin::kRecollected);
                         requeued_roots.insert(root);
