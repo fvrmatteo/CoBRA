@@ -4027,7 +4027,12 @@ namespace cobra {
                     return;
                 }
                 OutcomeCache::Entry entry = proposal;
-                if (proposal != nullptr) {
+                // Only run speculative Bitwuzla proofs in background workers for full-root
+                // candidates (`node_limit == 0`). Recut/sub-cut candidates (`node_limit != 0`)
+                // still benefit from 4-core parallel `ProposeRewrite` search, while deferring
+                // SMT verification to the main loop avoids running thousands of wasted solver
+                // queries on proposals later rejected by `cost >= budget` or staleness.
+                if (proposal != nullptr && task.input.node_limit == 0) {
                     bool reads_variable = false;
                     if (MinimumInstructions(
                             *proposal->expr, proposal->real_var_positions, task.leaf_needs_cast,
