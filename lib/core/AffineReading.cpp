@@ -14,9 +14,9 @@ namespace cobra {
     namespace {
 
         // Probes on random inputs, past the ones that move a single leaf.
-        constexpr size_t kRandomProbes = 96;
+        constexpr size_t kRandomProbes = 64;
         // How many fits the search for the constant xored in may try.
-        constexpr size_t kMaxFits = 4096;
+        constexpr size_t kMaxFits = 1024;
 
         // What a leaf can be: the bits that vary with its variable, and the
         // value it reads when the variable is zero.
@@ -200,12 +200,53 @@ namespace cobra {
             return sum;
         }
 
-    } // namespace
+        // Collect the union of explicit constant AND masks applied directly to each
+        // variable across `expr`. When every use of variable `i` is masked by some
+        // submask of `M_i` (`x & M_i`), the root only depends on `x & M_i` and fitting
+        // an affine form over the masked leaf `leaves[i] & M_i` recovers carry-sub and
+        // shifted-carry-XOR identities that fail when bits outside `M_i` are moved.
+        std::vector< uint64_t > CollectExplicitLeafMasks(const Expr &expr, size_t count, uint64_t full) {
+            std::vector< uint64_t > masks(count, 0);
+            std::vector< bool > unmasked(count, false);
+            std::vector< const Expr * > work{ &expr };
+            while (!work.empty()) {
+                const Expr *node = work.back();
+                work.pop_back();
+                if (node->kind == Expr::Kind::kVariable) {
+                    if (node->var_index < count) {
+                        unmasked[node->var_index] = true;
+                    }
+                    continue;
+                }
+                if (node->kind == Expr::Kind::kAnd && node->children.size() == 2) {
+                    for (unsigned side = 0; side < 2; ++side) {
+                        const auto &v = *node->children[side];
+                        const auto &c = *node->children[1 - side];
+                        if (v.kind == Expr::Kind::kVariable && c.kind == Expr::Kind::kConstant) {
+                            if (v.var_index < count) {
+                                masks[v.var_index] |= c.constant_val & full;
+                            }
+                            goto next_node;
+                        }
+                    }
+                }
+                for (const auto &child : node->children) {
+                    work.push_back(child.get());
+                }
+            next_node:;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (unmasked[i] || masks[i] == 0) {
+                    masks[i] = full;
+                }
+            }
+            return masks;
+        }
 
-    std::unique_ptr< Expr > ReadAsAffineOfLeaves(
-        const Expr &expr, const std::vector< std::unique_ptr< Expr > > &leaves, uint32_t bitwidth,
-        uint64_t demanded
-    ) {
+        std::unique_ptr< Expr > ReadAsAffineOfLeavesImpl(
+            const Expr &expr, const std::vector< std::unique_ptr< Expr > > &leaves, uint32_t bitwidth,
+            uint64_t demanded
+        ) {
         const uint64_t full = Bitmask(bitwidth);
         demanded &= full;
         if (demanded == 0 || bitwidth == 0 || bitwidth > 64) {
@@ -341,6 +382,42 @@ namespace cobra {
             }
         }
         return best;
+        }
+
+    } // namespace
+
+    std::unique_ptr< Expr > ReadAsAffineOfLeaves(
+        const Expr &expr, const std::vector< std::unique_ptr< Expr > > &leaves, uint32_t bitwidth,
+        uint64_t demanded
+    ) {
+        if (auto direct = ReadAsAffineOfLeavesImpl(expr, leaves, bitwidth, demanded)) {
+            return direct;
+        }
+        if (bitwidth == 0 || bitwidth > 64 || leaves.empty()) {
+            return nullptr;
+        }
+        const uint64_t full = Bitmask(bitwidth);
+        const auto masks    = CollectExplicitLeafMasks(expr, leaves.size(), full);
+        bool tightened      = false;
+        std::vector< std::unique_ptr< Expr > > masked_leaves;
+        masked_leaves.reserve(leaves.size());
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            if (leaves[i] == nullptr) {
+                return nullptr;
+            }
+            if (masks[i] != full) {
+                tightened = true;
+                masked_leaves.push_back(
+                    Expr::BitwiseAnd(CloneExpr(*leaves[i]), Expr::Constant(masks[i]))
+                );
+            } else {
+                masked_leaves.push_back(CloneExpr(*leaves[i]));
+            }
+        }
+        if (!tightened) {
+            return nullptr;
+        }
+        return ReadAsAffineOfLeavesImpl(expr, masked_leaves, bitwidth, demanded);
     }
 
 } // namespace cobra

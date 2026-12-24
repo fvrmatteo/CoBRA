@@ -13,7 +13,7 @@
 ;
 ; CHECK-LABEL: @same_condition(
 ; CHECK-NOT: @llvm.fshl
-; CHECK: icmp eq i64 %{{.*}}, 90
+; CHECK: icmp eq i16 %w, 90
 ; CHECK: zext i1
 ; CHECK: ret i64
 define i64 @same_condition(i16 noundef %w) {

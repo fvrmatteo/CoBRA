@@ -11,8 +11,8 @@
 ;
 ; CHECK-LABEL: @negated_condition(
 ; CHECK-NOT: @llvm.fshl
-; CHECK: icmp eq i64 %{{.*}}, 5
-; CHECK: zext i1
+; CHECK: %c = icmp eq i8 %v, 5
+; CHECK: zext i1 %c to i64
 ; CHECK: add i64 -1,
 define i64 @negated_condition(i8 noundef %v) {
   %c = icmp eq i8 %v, 5

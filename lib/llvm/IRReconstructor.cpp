@@ -149,10 +149,94 @@ namespace cobra {
             return Built(builder.CreateCast(opcode, value, type, name), reuse);
         }
 
+        // Try to match or emit an `icmp` at a narrower width when both operands are
+        // lossless extensions (or an extension and an in-range constant), so CoBRA
+        // reuses dominating narrow comparisons like `icmp eq i16 %chunk, 0` instead of
+        // duplicating wide `zext` + `icmp eq i64` SSA values.
         llvm::Value *EmitCompare(
             llvm::CmpInst::Predicate predicate, llvm::Value *lhs, llvm::Value *rhs,
             llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse
         ) {
+            const auto try_narrow = [&](llvm::Value *&a, llvm::Value *&b) {
+                auto *za = llvm::dyn_cast< llvm::ZExtInst >(a);
+                auto *zb = llvm::dyn_cast< llvm::ZExtInst >(b);
+                auto *sa = llvm::dyn_cast< llvm::SExtInst >(a);
+                auto *sb = llvm::dyn_cast< llvm::SExtInst >(b);
+                const bool eq_or_ult = predicate == llvm::CmpInst::ICMP_EQ
+                    || predicate == llvm::CmpInst::ICMP_NE
+                    || predicate == llvm::CmpInst::ICMP_ULT
+                    || predicate == llvm::CmpInst::ICMP_ULE
+                    || predicate == llvm::CmpInst::ICMP_UGT
+                    || predicate == llvm::CmpInst::ICMP_UGE;
+                const bool eq_or_slt = predicate == llvm::CmpInst::ICMP_EQ
+                    || predicate == llvm::CmpInst::ICMP_NE
+                    || predicate == llvm::CmpInst::ICMP_SLT
+                    || predicate == llvm::CmpInst::ICMP_SLE
+                    || predicate == llvm::CmpInst::ICMP_SGT
+                    || predicate == llvm::CmpInst::ICMP_SGE;
+                auto drop_if_created_dead = [&](llvm::Instruction *ext) {
+                    if (ext != nullptr && reuse != nullptr && reuse->created.contains(ext) && ext->use_empty()) {
+                        reuse->created.erase(ext);
+                        ext->eraseFromParent();
+                    }
+                };
+                if (eq_or_ult && za != nullptr && zb != nullptr
+                    && za->getSrcTy() == zb->getSrcTy() && za->getSrcTy()->isIntegerTy())
+                {
+                    llvm::Value *na = za->getOperand(0);
+                    llvm::Value *nb = zb->getOperand(0);
+                    a = na;
+                    b = nb;
+                    drop_if_created_dead(za);
+                    drop_if_created_dead(zb);
+                    return;
+                }
+                if (eq_or_slt && sa != nullptr && sb != nullptr
+                    && sa->getSrcTy() == sb->getSrcTy() && sa->getSrcTy()->isIntegerTy())
+                {
+                    llvm::Value *na = sa->getOperand(0);
+                    llvm::Value *nb = sb->getOperand(0);
+                    a = na;
+                    b = nb;
+                    drop_if_created_dead(sa);
+                    drop_if_created_dead(sb);
+                    return;
+                }
+                auto narrow_with_const = [&](llvm::CastInst *ext, llvm::Value *other, bool is_zext,
+                                             llvm::Value *&out_ext, llvm::Value *&out_other) {
+                    if (ext == nullptr || !ext->getSrcTy()->isIntegerTy()) {
+                        return false;
+                    }
+                    auto *ci = llvm::dyn_cast< llvm::ConstantInt >(other);
+                    if (ci == nullptr) {
+                        return false;
+                    }
+                    const unsigned narrow_bw = ext->getSrcTy()->getIntegerBitWidth();
+                    const bool fits = is_zext ? ci->getValue().isIntN(narrow_bw)
+                                              : ci->getValue().isSignedIntN(narrow_bw);
+                    if (!fits) {
+                        return false;
+                    }
+                    out_ext   = ext->getOperand(0);
+                    out_other = llvm::ConstantInt::get(ext->getSrcTy(), ci->getValue().trunc(narrow_bw));
+                    drop_if_created_dead(ext);
+                    return true;
+                };
+                if (eq_or_ult && narrow_with_const(za, b, true, a, b)) {
+                    return;
+                }
+                if (eq_or_ult && narrow_with_const(zb, a, true, b, a)) {
+                    return;
+                }
+                if (eq_or_slt && narrow_with_const(sa, b, false, a, b)) {
+                    return;
+                }
+                if (eq_or_slt && narrow_with_const(sb, a, false, b, a)) {
+                    return;
+                }
+            };
+            try_narrow(lhs, rhs);
+
             if (reuse != nullptr) {
                 const auto swapped = llvm::CmpInst::getSwappedPredicate(predicate);
                 auto *found = FindReader(lhs, rhs, *reuse, [&](const llvm::Instruction &inst) {
@@ -379,10 +463,14 @@ namespace cobra {
         const std::vector< uint32_t > &var_map, LeafSupply *leaves, IrReuse *reuse,
         bool condition_forms, bool two_valued_selects, uint32_t build_width
     ) {
+        (void) condition_forms;
         SubtreeMemo memo;
+        // Always enable intra-rewrite CSE (`&memo`) and canonical condition/sub/sext/select
+        // lowering so rewrites match existing dominating SSA values and never duplicate
+        // shared subexpressions.
         return Reconstruct(
-            expr, candidate, builder, var_map, leaves, reuse, condition_forms, two_valued_selects, build_width,
-            condition_forms ? &memo : nullptr
+            expr, candidate, builder, var_map, leaves, reuse, /*condition_forms=*/true, two_valued_selects,
+            build_width, &memo
         );
     }
 

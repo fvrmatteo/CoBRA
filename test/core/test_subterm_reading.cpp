@@ -71,4 +71,29 @@ namespace cobra {
         EXPECT_EQ(ReadAsBitwiseOfSubterms(*tree, 2, 64, Opts()), nullptr);
     }
 
+    // Masked average-to-AND MBA with unrelated odd multipliers (0x2AAAAAAB / 0x55555555
+    // and 0x0AAAAAAB / 0x15555555):
+    // `K * masked_x - (((M * masked_x) ^ masked_x) >> 1) == (M * masked_x) & masked_x`
+    // whenever `M * masked_x + masked_x < 2^32`.
+    TEST(SubtermReading, ReadsMaskedAverageToAndWithUnrelatedOddFactors) {
+        const auto check_case = [](uint64_t K, uint64_t M, uint64_t mask) {
+            const auto mx = [&] { return Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(mask)); };
+            auto lhs      = Expr::Mul(Expr::Constant(K), mx());
+            auto m_x      = Expr::Mul(Expr::Constant(M), mx());
+            auto xored    = Expr::BitwiseXor(std::move(m_x), mx());
+            auto shifted  = Expr::LogicalShr(std::move(xored), 1);
+            auto tree     = Expr::Add(std::move(lhs), Expr::Negate(std::move(shifted)));
+
+            Options opts{ .bitwidth = 32, .max_vars = 2, .spot_check = true };
+            auto answer = ReadAsBitwiseOfSubterms(*tree, 1, 32, opts);
+            ASSERT_NE(answer, nullptr) << "K=" << std::hex << K << " M=" << M;
+            for (uint64_t x = 0; x < 256; ++x) {
+                ASSERT_EQ(EvalExpr(*tree, { x }, 32), EvalExpr(*answer, { x }, 32)) << "x=" << x;
+            }
+            EXPECT_TRUE(IsBetter(ComputeCost(*answer).cost, ComputeCost(*tree).cost));
+        };
+        check_case(0x2AAAAAABULL, 0x55555555ULL, 0x2ULL);
+        check_case(0x0AAAAAABULL, 0x15555555ULL, 0x7ULL);
+    }
+
 } // namespace cobra

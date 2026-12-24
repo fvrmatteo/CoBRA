@@ -429,7 +429,13 @@ namespace cobra {
         size_t HighWaterMark() const;
 
       private:
-        std::vector< WorkItem > items_;
+        struct Entry
+        {
+            uint64_t seq = 0;
+            WorkItem item;
+        };
+        std::vector< Entry > items_;
+        uint64_t next_seq_ = 0;
         size_t high_water_ = 0;
     };
 
@@ -439,7 +445,7 @@ namespace cobra {
 
     std::optional< PassId > SelectNextPass(
         const WorkItem &item, const OrchestratorPolicy &policy, uint32_t verifications_used,
-        const PassAttemptCache &cache
+        const PassAttemptCache &cache, const StateFingerprint *precomputed_fp = nullptr
     );
 
     // ---------------------------------------------------------------

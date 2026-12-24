@@ -20,7 +20,7 @@ namespace cobra {
         // How many subterms are tried alone, how many of them in pairs, and on how many inputs.
         constexpr size_t kMaxSubterms = 64;
         constexpr size_t kMaxPairedSubterms = 24;
-        constexpr size_t kProbes = 128;
+        constexpr size_t kProbes = 64;
 
         size_t NodeCount(const Expr &expr) {
             size_t count = 1;
@@ -30,9 +30,11 @@ namespace cobra {
             return count;
         }
 
-        // Whether `expr` computes with carries or shifts, so that the bitwise reading cannot see
-        // through it: an atom of the semilinear reading, or a variable.
-        bool IsArithmetic(const Expr &expr) {
+        // Whether `expr` is an arithmetic atom or a masked/known-bits leaf or arithmetic
+        // subterm (`x & M`, `x | M`, `(x & M) * C`). Including masked leaves/subterms lets
+        // subterm reading pair `x & mask` directly with `0x55555555 * (x & mask)` even when
+        // `LeafBits` embedded the mask as `kAnd(kVariable, kConstant)`.
+        bool IsSubtermCandidate(const Expr &expr) {
             switch (expr.kind) {
                 case Expr::Kind::kVariable:
                 case Expr::Kind::kAdd:
@@ -40,6 +42,19 @@ namespace cobra {
                 case Expr::Kind::kNeg:
                 case Expr::Kind::kShr:
                     return true;
+                case Expr::Kind::kAnd:
+                case Expr::Kind::kOr:
+                    if (expr.children.size() == 2) {
+                        const bool c0 = expr.children[0]->kind == Expr::Kind::kConstant;
+                        const bool c1 = expr.children[1]->kind == Expr::Kind::kConstant;
+                        if (c0 != c1) {
+                            const auto &other = *expr.children[c0 ? 1 : 0];
+                            return other.kind == Expr::Kind::kVariable || other.kind == Expr::Kind::kAdd
+                                || other.kind == Expr::Kind::kMul || other.kind == Expr::Kind::kNeg
+                                || other.kind == Expr::Kind::kShr;
+                        }
+                    }
+                    return false;
                 default:
                     return false;
             }
@@ -56,7 +71,7 @@ namespace cobra {
                 for (const auto &child : node->children) {
                     work.push_back(child.get());
                 }
-                if (node == &root || !IsArithmetic(*node)) {
+                if (node == &root || !IsSubtermCandidate(*node)) {
                     continue;
                 }
                 auto &bucket = by_hash[std::hash< Expr >{}(*node)];

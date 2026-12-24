@@ -76,7 +76,8 @@ namespace cobra {
                 Simulate();
 
                 rebuilt_.resize(nodes_.size());
-                std::map< std::pair< unsigned, std::vector< uint64_t > >, std::vector< uint32_t > > classes;
+                std::unordered_map< uint64_t, std::vector< uint32_t > > classes;
+                classes.reserve(nodes_.size());
                 bool sweeping = true;
                 for (uint32_t i = 0; i < nodes_.size(); ++i) {
                     const Node &node = nodes_[i];
@@ -84,7 +85,7 @@ namespace cobra {
                     if (!node.simulated) {
                         continue;
                     }
-                    auto &members = classes[{ node.width, Signature(i) }];
+                    auto &members = classes[SignatureHash(i, node.width)];
                     if (node.variable || node.term.is_value()) {
                         members.push_back(i);
                         continue;
@@ -105,7 +106,7 @@ namespace cobra {
                             : terms_.mk_bv_value_uint64(terms_.mk_bv_sort(node.width), values_[i][0]);
                     } else {
                         for (uint32_t member : members) {
-                            if (AgreeOnCounterexamples(i, member)) {
+                            if (nodes_[member].width == node.width && AgreeOnAllSamples(i, member)) {
                                 candidate = rebuilt_[member];
                                 break;
                             }
@@ -242,8 +243,24 @@ namespace cobra {
                 }
             }
 
-            std::vector< uint64_t > Signature(uint32_t i) const {
-                return { values_[i].begin(), values_[i].begin() + kRandomSamples };
+            uint64_t SignatureHash(uint32_t i, unsigned width) const {
+                uint64_t h = 0xCBF29CE484222325ULL ^ static_cast< uint64_t >(width);
+                const auto &vals = values_[i];
+                for (unsigned slot = 0; slot < kRandomSamples; ++slot) {
+                    h = (h ^ vals[slot]) * 0x100000001B3ULL;
+                }
+                return h;
+            }
+
+            bool AgreeOnAllSamples(uint32_t a, uint32_t b) const {
+                const auto &va = values_[a];
+                const auto &vb = values_[b];
+                for (unsigned slot = 0; slot < kRandomSamples; ++slot) {
+                    if (va[slot] != vb[slot]) {
+                        return false;
+                    }
+                }
+                return AgreeOnCounterexamples(a, b);
             }
 
             bool IsConstant(uint32_t i) const {
@@ -1156,31 +1173,40 @@ namespace cobra {
             bitwuzla::Result Ask(
                 const Term &formula, Clock::time_point deadline, bool models, bitwuzla::Bitwuzla **kept
             ) {
-                bitwuzla::Options options;
-                // No deadline is no time limit. Given as the milliseconds left
-                // until the end of time, the limit is added to the clock and
-                // overflows it where the clock counts nanoseconds, so every
-                // check would end before it began.
-                if (deadline != Clock::time_point::max()) {
-                    const auto left =
-                        std::chrono::duration_cast< std::chrono::milliseconds >(deadline - Clock::now());
-                    options.set(
-                        bitwuzla::Option::TIME_LIMIT_PER,
-                        static_cast< uint64_t >(std::max< int64_t >(1, left.count()))
-                    );
+                auto &slot = models ? solver_model_ : solver_check_;
+                if (!slot) {
+                    bitwuzla::Options options;
+                    options.set(bitwuzla::Option::REWRITE_LEVEL, settings_.rewrite_level);
+                    options.set(bitwuzla::Option::PRODUCE_MODELS, models);
+                    slot = std::make_unique< bitwuzla::Bitwuzla >(terms_, options);
                 }
-                options.set(bitwuzla::Option::REWRITE_LEVEL, settings_.rewrite_level);
-                options.set(bitwuzla::Option::PRODUCE_MODELS, models);
-                solver_ = std::make_unique< bitwuzla::Bitwuzla >(terms_, options);
                 LemmaTerminator terminator(deadline, settings_.stop);
-                solver_->configure_terminator(&terminator);
-                solver_->assert_formula(formula);
-                const auto answer = solver_->check_sat();
-                solver_->configure_terminator(nullptr);
-                if (kept != nullptr) {
-                    *kept = solver_.get();
+                slot->configure_terminator(&terminator);
+                slot->push(1);
+                slot->assert_formula(formula);
+                const auto answer = slot->check_sat();
+                slot->configure_terminator(nullptr);
+                if (kept != nullptr && answer == bitwuzla::Result::SAT && models) {
+                    *kept = slot.get();
+                    // Caller reads the model immediately, then we pop on next Ask / via guard.
+                    model_pushed_ = true;
+                } else {
+                    slot->pop(1);
+                    if (answer == bitwuzla::Result::UNKNOWN) {
+                        // Reset after an interrupted solve so subsequent lemmas start fresh.
+                        slot.reset();
+                    }
                 }
                 return answer;
+            }
+
+            void ReleaseModelScope() {
+                if (model_pushed_) {
+                    model_pushed_ = false;
+                    if (solver_model_) {
+                        solver_model_->pop(1);
+                    }
+                }
             }
 
             // A linear candidate is only ever asked with its atoms cut free: that
@@ -1219,9 +1245,10 @@ namespace cobra {
                 const bool models = counterexamples_ < kMaxCounterexamples;
                 bitwuzla::Bitwuzla *solver = nullptr;
                 const auto answer          = Ask(full, settings_.deadline, models, &solver);
-                if (answer == bitwuzla::Result::SAT && models) {
+                if (answer == bitwuzla::Result::SAT && models && solver != nullptr) {
                     AddCounterexample(*solver);
                 }
+                ReleaseModelScope();
                 return answer;
             }
 
@@ -1236,7 +1263,9 @@ namespace cobra {
             std::vector< Term > linear_atoms_;
             std::unordered_map< uint64_t, std::optional< std::vector< uint32_t > > > support_;
             std::unordered_map< uint64_t, bool > arithmetic_;
-            std::unique_ptr< bitwuzla::Bitwuzla > solver_;
+            std::unique_ptr< bitwuzla::Bitwuzla > solver_check_;
+            std::unique_ptr< bitwuzla::Bitwuzla > solver_model_;
+            bool model_pushed_ = false;
             std::mt19937_64 random_{ 0x5eedC0B7A };
             unsigned counterexamples_ = 0;
             mutable std::vector< uint64_t > operands_; // `Evaluate`'s

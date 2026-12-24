@@ -1,6 +1,5 @@
 #include "cobra/llvm/CobraPass.h"
 #include "IRReconstructor.h"
-#include "RealInputReading.h"
 #include "LocalDemandedBits.h"
 #include "SmtStrategy.h"
 #include "DeferredFingerprints.h"
@@ -1055,45 +1054,55 @@ namespace cobra {
             log << "\n";
         }
 
-        void AppendExprKey(const Expr &expr, std::string &out) {
-            out += static_cast< char >('a' + static_cast< int >(expr.kind));
-            switch (expr.kind) {
-                case Expr::Kind::kConstant:
-                case Expr::Kind::kShr: // constant_val carries the shift amount
-                    out += std::to_string(expr.constant_val);
-                    break;
-                case Expr::Kind::kVariable:
-                    out += std::to_string(expr.var_index);
-                    break;
-                default:
-                    break;
-            }
-            out += '(';
-            for (const auto &child : expr.children) {
-                AppendExprKey(*child, out);
-            }
-            out += ')';
-        }
+        // 128-bit deterministic structural hasher (SplitMix64 + FNV-1a). Encodes
+        // any candidate + options into 22 URL-safe base64 chars — fitting strictly
+        // inside libc++'s 22-byte Small String Optimization buffer (0 heap
+        // allocations per lookup!) while remaining build/process deterministic for
+        // `SaveUnknownMemo` / `RestoreUnknownMemo`.
+        struct StructuralHash128
+        {
+            uint64_t h1 = 0xCBF29CE484222325ULL;
+            uint64_t h2 = 0x9E3779B97F4A7C15ULL;
 
-        // Everything the solve below observes about a candidate. The
-        // serialization is structural rather than a hash so that distinct
-        // candidates can never collide onto a shared outcome.
-        //
-        // cand.evaluator is deliberately absent: it evaluates the same LLVM
-        // tree that cand.expr was built from, so the AST already pins its
-        // behaviour. cand.leaf_values is absent for the same reason the cache
-        // is useful at all — the leaves differ between rediscoveries of the
-        // same tree, and the outcome refers to them only by index.
-        //
-        // Only the arity of cand.var_names is included, not the names. A
-        // solve reads variables as the indices cand.expr carries and reports
-        // real_vars as indices too, so the names cannot change the outcome —
-        // but they are LLVM value names, which differ every time the same
-        // shape is rediscovered on different SSA values. Keying on them made
-        // each rediscovery a miss, which is precisely the case the cache
-        // exists to catch.
-        // FNV-1a: unlike `std::hash`, the same in every build, for what a key
-        // or a tag outlives the process in (a saved memo, the IR).
+            void Mix(uint64_t v) {
+                h1 = (h1 ^ v) * 0x100000001B3ULL;
+                uint64_t z = h2 + v + 0x9E3779B97F4A7C15ULL;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                h2 = z ^ (z >> 31);
+            }
+
+            void MixExpr(const Expr &expr) {
+                Mix(static_cast< uint64_t >(expr.kind) | (static_cast< uint64_t >(expr.children.size()) << 8));
+                if (expr.kind == Expr::Kind::kConstant || expr.kind == Expr::Kind::kShr) {
+                    Mix(expr.constant_val);
+                } else if (expr.kind == Expr::Kind::kVariable) {
+                    Mix(expr.var_index);
+                }
+                for (const auto &child : expr.children) {
+                    MixExpr(*child);
+                }
+                Mix(0xA5A5A5A55A5A5A5AULL);
+            }
+
+            std::string ToKey() const {
+                static constexpr char kAlpha[] =
+                    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+                std::string out(22, '0');
+                uint64_t lo = h1;
+                uint64_t hi = h2;
+                for (int i = 0; i < 11; ++i) {
+                    out[static_cast< size_t >(i)] = kAlpha[lo & 63U];
+                    lo >>= 6;
+                }
+                for (int i = 0; i < 11; ++i) {
+                    out[static_cast< size_t >(11 + i)] = kAlpha[hi & 63U];
+                    hi >>= 6;
+                }
+                return out;
+            }
+        };
+
         uint64_t StableHash(std::string_view text) {
             uint64_t hash = 0xCBF29CE484222325ULL;
             for (const unsigned char c : text) {
@@ -1103,66 +1112,44 @@ namespace cobra {
         }
 
         std::string CandidateKey(const MBACandidate &cand, const CobraPassOptions &options) {
-            std::string key;
-            key += std::to_string(cand.bitwidth);
-            key += '|';
-            key += std::to_string(cand.demanded_mask);
-            key += '|';
-            key += std::to_string(options.max_vars);
-            // Every number is followed by a separator, so no two settings
-            // spell the same key: a key is also what a saved memo of unknown
-            // proofs (`SaveUnknownMemo`) is matched by in a later process.
-            key += options.z3_verify ? "|z" : "|-";
-            key += std::to_string(options.z3_settings.timeout_ms);
-            key += ',';
-            key += std::to_string(static_cast< int >(options.z3_settings.unknown_result_mode));
-            key += ',';
-            key += std::to_string(options.z3_settings.rewrite_level);
-            key += ',';
-            key += std::to_string(static_cast< int >(options.z3_settings.strategy));
-            key += options.z3_settings.sweep ? ",s," : ",,";
-            key += std::to_string(static_cast< uint64_t >(options.enabled_families));
-            key += options.boolean_variables ? "|b" : "|";
-            key += options.read_conditions ? "c" : "";
-            key += options.cut_wide_roots ? "w" : "";
-            key += options.shared_cut_wide_roots ? "W" : "";
-            key += options.dominating_cut_wide_roots ? "D" : "";
-            key += options.real_input_reading ? "r" : "";
-            key += options.real_inputs_only ? "R" : "";
-            key += options.narrow_wide_products ? "p" : "";
-            key += options.subterm_reading ? "t" : "";
-            key += options.affine_reading ? "a" : "";
-            key += options.read_narrow_roots_wide ? "n" : "";
-            key += options.two_valued_selects ? "s" : "";
-            key += options.unblock_shared_values ? "u" : "";
-            key += options.read_bit_intrinsics ? "i" : "";
-            // The boolean cut is searched by the boolean reading alone, so its
-            // verdict is not the one an identical tree read the ordinary way has.
-            key += cand.node_limit == kBooleanCutLimit ? "B" : "";
-            key += cand.comparison_free_only ? "F" : "";
-            key += ':';
-            key += std::to_string(StableHash(options.z3_settings.llvm_passes));
-            key += '|';
-            key += std::to_string(cand.var_names.size());
-            key += '|';
-            // The signature is the tree's values on the Boolean cube, so the
-            // expression below already determines it, and it is 2^variables
-            // numbers long: written out in full it was most of every key past
-            // a handful of variables, copied a dozen times per candidate and
-            // held in every cache entry. A key without an expression is never
-            // shared (below), so there it has nothing to tell apart either.
-            if (cand.expr != nullptr) {
-                AppendExprKey(*cand.expr, key);
-            } else {
-                // Without an expression the key is the signature alone, which
-                // two different trees can share - and with the solver off a
-                // rewrite found for one would be served to the other unprobed.
-                // Such a key is never shared.
+            if (cand.expr == nullptr) {
                 static std::atomic< uint64_t > unshared{ 0 };
-                key += "|unshared:";
-                key += std::to_string(unshared.fetch_add(1, std::memory_order_relaxed));
+                StructuralHash128 h;
+                h.Mix(0x554E534841524544ULL);
+                h.Mix(unshared.fetch_add(1, std::memory_order_relaxed));
+                return h.ToKey();
             }
-            return key;
+            StructuralHash128 h;
+            h.Mix(cand.bitwidth);
+            h.Mix(cand.demanded_mask);
+            h.Mix(options.max_vars);
+            h.Mix(options.z3_settings.timeout_ms);
+            h.Mix(static_cast< uint64_t >(options.z3_settings.unknown_result_mode)
+                  | (static_cast< uint64_t >(options.z3_settings.rewrite_level) << 8)
+                  | (static_cast< uint64_t >(options.z3_settings.strategy) << 16)
+                  | (static_cast< uint64_t >(options.z3_settings.sweep ? 1U : 0U) << 24)
+                  | (static_cast< uint64_t >(options.z3_verify ? 1U : 0U) << 25));
+            h.Mix(static_cast< uint64_t >(options.enabled_families));
+            const uint64_t flags =
+                (uint64_t{ options.boolean_variables } << 0)
+                | (uint64_t{ options.read_conditions } << 1)
+                | (uint64_t{ options.cut_wide_roots } << 2)
+                | (uint64_t{ options.shared_cut_wide_roots } << 3)
+                | (uint64_t{ options.dominating_cut_wide_roots } << 4)
+                | (uint64_t{ options.narrow_wide_products } << 5)
+                | (uint64_t{ options.subterm_reading } << 6)
+                | (uint64_t{ options.affine_reading } << 7)
+                | (uint64_t{ options.read_narrow_roots_wide } << 8)
+                | (uint64_t{ options.two_valued_selects } << 9)
+                | (uint64_t{ options.unblock_shared_values } << 10)
+                | (uint64_t{ options.read_bit_intrinsics } << 11)
+                | (uint64_t{ cand.node_limit == kBooleanCutLimit } << 12)
+                | (uint64_t{ cand.comparison_free_only } << 13);
+            h.Mix(flags);
+            h.Mix(StableHash(options.z3_settings.llvm_passes));
+            h.Mix(cand.var_names.size());
+            h.MixExpr(*cand.expr);
+            return h.ToKey();
         }
 
         // CobraPass is constructed fresh for every pass-manager build, and
@@ -2068,7 +2055,7 @@ namespace cobra {
                           .enabled_families = options.enabled_families,
                           .evaluator        = cand.evaluator,
                           .demanded_mask    = cand.demanded_mask,
-                          .read_shifted_operand = options.unblock_shared_values };
+                          .read_shifted_operand = true };
 
             // Pass AST when available — unlocks semilinear,
             // MixedRewrite, and decomposition pipelines.
@@ -2094,7 +2081,8 @@ namespace cobra {
             }
 
             const auto search_begin = std::chrono::steady_clock::now();
-            auto result             = Simplify(cand.sig, cand.var_names, ast, opts);
+            const auto &sig         = EnsureSignature(cand);
+            auto result             = Simplify(sig, cand.var_names, ast, opts);
             const uint64_t searching = since(search_begin);
 
 
@@ -3318,16 +3306,20 @@ namespace cobra {
                 // signature on every Boolean input.
                 const auto cube_agrees = [&] {
                     const auto variables = static_cast< uint32_t >(cand.var_names.size());
-                    if (variables > 20 || cand.sig.size() != (size_t{ 1 } << variables)) {
+                    if (variables > 20) {
+                        return false;
+                    }
+                    const auto &sig = EnsureSignature(cand);
+                    if (sig.size() != (size_t{ 1 } << variables)) {
                         return false;
                     }
                     std::vector< uint64_t > values(variables);
-                    for (size_t input = 0; input < cand.sig.size(); ++input) {
+                    for (size_t input = 0; input < sig.size(); ++input) {
                         for (uint32_t v = 0; v < variables; ++v) {
                             values[v] = (input >> v) & 1;
                         }
                         if (EvalExpr(*z3_expr, values, cand.bitwidth)
-                            != (cand.sig[input] & cand.demanded_mask & Bitmask(cand.bitwidth)))
+                            != (sig[input] & cand.demanded_mask & Bitmask(cand.bitwidth)))
                         {
                             return false;
                         }
@@ -4646,9 +4638,8 @@ namespace cobra {
         // `shared` (`unblock_shared_values`): also where the bitwise operation
         // has other readers. It stays for them, and the extension is still traded
         // for the operation over the one the function holds - no instruction more.
-        bool WidenExtendedBitwise(llvm::Function &f, bool shared) {
+        bool WidenExtendedBitwise(llvm::Function &f, const llvm::DominatorTree &dominators, bool shared) {
             bool changed = false;
-            llvm::DominatorTree dominators(f);
             for (auto &block : f) {
                 for (auto it = block.begin(); it != block.end();) {
                     auto *ext = llvm::dyn_cast< llvm::CastInst >(&*it++);
@@ -5656,265 +5647,6 @@ namespace cobra {
             return false;
         }
 
-        // `CobraPassOptions::real_input_reading`: where a root read over its real
-        // inputs keeps the key of the slice it was read on, so that a later run
-        // reads it again only when the slice changed. A proof the solver could not
-        // decide leaves no key: an unknown is no refutation.
-        constexpr const char *kRealInputReadMD = "cobra.real-inputs";
-
-        // A value the reading roots at: an operation a slice is followed through,
-        // of more than one bit and no more than the search's 64.
-        bool IsRealInputRoot(const llvm::Instruction &inst) {
-            const auto *type = llvm::dyn_cast< llvm::IntegerType >(inst.getType());
-            return type != nullptr && type->getBitWidth() > 1 && type->getBitWidth() <= 64 && IsRealInputOperation(inst);
-        }
-
-        // How much a slice may hold: the operations followed and the values they
-        // stop at. A root past either is not read. And how much its probes may
-        // cost: every input is moved from every base point and the slice run
-        // again each time, so the price is the operations times the inputs - on a
-        // hash chain every link is a root whose slice is the whole chain before it.
-        constexpr uint32_t kMaxRealInputNodes = 4096;
-        constexpr uint32_t kMaxRealInputs     = 64;
-        constexpr uint64_t kMaxRealInputProbeCost = 16384;
-
-        // The slice as the question it poses: every operation with its operands
-        // by position in the slice, every input by its width.
-        uint64_t RealInputSliceKey(const RealInputSlice &slice, uint64_t tag) {
-            llvm::DenseMap< const llvm::Value *, uint64_t > position;
-            uint64_t key = tag ^ 0x5245414C494E5055ULL;
-            const auto mix = [&](uint64_t value) {
-                key = static_cast< uint64_t >(llvm::hash_combine(key, value));
-            };
-            for (auto *input : slice.inputs) {
-                position[input] = position.size();
-                mix(input->getType()->getIntegerBitWidth());
-            }
-            for (auto *node : slice.nodes) {
-                mix(node->getOpcode());
-                mix(node->getType()->getIntegerBitWidth());
-                if (const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(node)) {
-                    mix(cmp->getPredicate());
-                }
-                if (const auto *call = llvm::dyn_cast< llvm::IntrinsicInst >(node)) {
-                    mix(call->getIntrinsicID());
-                }
-                for (const llvm::Use &operand : node->operands()) {
-                    if (const auto *constant = llvm::dyn_cast< llvm::ConstantInt >(operand.get())) {
-                        mix(static_cast< uint64_t >(llvm::hash_value(constant->getValue())));
-                    } else if (const auto found = position.find(operand.get()); found != position.end()) {
-                        mix(found->second);
-                    }
-                }
-                position[node] = position.size();
-            }
-            return key;
-        }
-
-        uint64_t ExprNodes(const Expr &expr) {
-            uint64_t nodes = 1;
-            for (const auto &child : expr.children) {
-                nodes += ExprNodes(*child);
-            }
-            return nodes;
-        }
-
-        // The roots the run turned down for more leaves than `max_vars`, or whose
-        // trees ended in an operation, read over the values they really read
-        // (`RealInputReading.h`), latest first: a root
-        // rewritten this way takes the roots inside its slice with it. Each answer
-        // is proved against the root's own instructions, every input free, and
-        // taken only when it holds fewer operations than the slice.
-        bool ReadRootsOverRealInputs(
-            llvm::Function &f, const std::vector< llvm::WeakTrackingVH > &wide, const CobraPassOptions &options,
-            uint64_t options_tag, bool descend
-        ) {
-            if (!options.z3_verify || wide.empty()) {
-                return false;
-            }
-            llvm::DenseMap< const llvm::Instruction *, size_t > position;
-            for (auto &inst : llvm::instructions(f)) {
-                position[&inst] = position.size();
-            }
-            std::vector< std::pair< size_t, llvm::Instruction * > > ordered;
-            for (const auto &handle : wide) {
-                auto *root = llvm::dyn_cast_or_null< llvm::Instruction >(static_cast< llvm::Value * >(handle));
-                if (const auto found = root != nullptr ? position.find(root) : position.end(); found != position.end()) {
-                    ordered.emplace_back(found->second, root);
-                }
-            }
-            std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-            ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
-            std::vector< llvm::WeakTrackingVH > roots;
-            for (const auto &[at, root] : ordered) {
-                roots.emplace_back(root);
-            }
-
-            const auto say = [&](const llvm::Instruction &root, const llvm::Twine &what) {
-                if (DetectDebug()) {
-                    llvm::errs() << "cobra: real inputs" << root << ": " << what << "\n";
-                }
-            };
-            // One root: rewritten, or not.
-            const auto read_root = [&](llvm::Instruction *root) -> bool {
-                const auto slice = SliceToRealInputs(*root, kMaxRealInputNodes, kMaxRealInputs);
-                if (!slice.has_value()) {
-                    say(*root, "no slice within the bounds");
-                    return false;
-                }
-                if (static_cast< uint64_t >(slice->nodes.size()) * slice->inputs.size() > kMaxRealInputProbeCost) {
-                    say(*root, llvm::Twine(slice->nodes.size()) + " operations over " + llvm::Twine(slice->inputs.size())
-                                   + " inputs: too costly to probe");
-                    return false;
-                }
-                const uint64_t key = RealInputSliceKey(*slice, options_tag);
-                if (auto *node = root->getMetadata(kRealInputReadMD); node != nullptr && node->getNumOperands() == 1) {
-                    if (auto *seen = llvm::mdconst::dyn_extract< llvm::ConstantInt >(node->getOperand(0));
-                        seen != nullptr && seen->getZExtValue() == key)
-                    {
-                        return false;
-                    }
-                }
-                const auto read = [&] {
-                    root->setMetadata(
-                        kRealInputReadMD,
-                        llvm::MDNode::get(
-                            root->getContext(),
-                            { llvm::ConstantAsMetadata::get(
-                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(root->getContext()), key)
-                            ) }
-                        )
-                    );
-                };
-                Options search{ .bitwidth         = 64,
-                                .max_vars         = options.max_vars,
-                                .spot_check       = true,
-                                .enabled_families = options.enabled_families };
-                auto reading = ReadOverRealInputs(
-                    *slice, search, key, options_tag, options.cost_model, options.affine_reading
-                );
-                if (reading.expr == nullptr) {
-                    say(*root, llvm::Twine(slice->nodes.size()) + " operations over " + llvm::Twine(slice->inputs.size())
-                                   + " inputs: " + reading.reason);
-                    read();
-                    return false;
-                }
-                if (ExprNodes(*reading.expr) >= slice->nodes.size()) {
-                    say(*root, "the answer is no smaller than the slice");
-                    read();
-                    return false;
-                }
-                auto settings = options.z3_settings;
-                settings.timeout_ms *= std::max< uint32_t >(
-                    1, std::min< uint32_t >(options.max_budget_scale, static_cast< uint32_t >(slice->nodes.size() / 64))
-                );
-                settings.unknown_result_mode = Z3UnknownResultMode::kFail;
-                const auto proof = VerifyRootOverInputs(
-                    *root, slice->inputs, reading.leaves, *reading.expr, reading.bitwidth, settings
-                );
-                // A constant the proof over the inputs could not decide is asked again over
-                // the value every path to them passes through, free: a constant for every
-                // value of it is one for the value the inputs give it, and the question
-                // above the cut is a fraction of the one through it - the quotients and
-                // products a word is hashed with stay below it.
-                auto decided = proof;
-                if (proof.unknown && reading.leaves.empty()) {
-                    if (const auto *cut = DominatingCut(*slice)) {
-                        decided = VerifyRootOverInputs(
-                            *root, slice->inputs, {}, *reading.expr, reading.bitwidth, settings, cut
-                        );
-                        say(*root, llvm::Twine("over the inputs undecided; over its cut ") + cut->getName() + ": "
-                                       + (decided.unknown ? "undecided" : decided.equivalent ? "proved" : "refuted"));
-                        if (!decided.unknown && !decided.equivalent) {
-                            // Refuted for some value of the cut, which says nothing of the
-                            // values the inputs give it: no refutation of the answer.
-                            return false;
-                        }
-                    }
-                }
-                if (decided.unknown) {
-                    say(*root, "the proof is undecided");
-                    return false;
-                }
-                if (!decided.equivalent) {
-                    say(*root, "the proof refutes the answer");
-                    read();
-                    return false;
-                }
-                MBACandidate rebuilt;
-                rebuilt.root     = root;
-                rebuilt.bitwidth = reading.bitwidth;
-                for (auto *leaf : reading.leaves) {
-                    const unsigned own = leaf->getType()->getIntegerBitWidth();
-                    rebuilt.leaf_values.push_back(leaf);
-                    rebuilt.leaf_widths.push_back(own < reading.bitwidth ? own : 0);
-                }
-                llvm::IRBuilder<> builder(root);
-                llvm::Value *built = ReconstructIr(*reading.expr, rebuilt, builder);
-                if (built == nullptr) {
-                    say(*root, "the answer could not be built");
-                    return false;
-                }
-                if (built->getType() != root->getType()) {
-                    built = builder.CreateTrunc(built, root->getType(), "cobra.real");
-                }
-                say(*root, llvm::Twine("rewritten over ") + llvm::Twine(reading.leaves.size()) + " of "
-                               + llvm::Twine(slice->inputs.size()) + " inputs, " + llvm::Twine(slice->nodes.size())
-                               + " operations");
-                root->replaceAllUsesWith(built);
-                llvm::RecursivelyDeleteTriviallyDeadInstructions(root);
-                return true;
-            };
-            // A root read and not rewritten hands its operations on, when the caller
-            // descends: a root over more inputs than `max_vars` may compute, below
-            // it, values over few.
-            llvm::DenseSet< const llvm::Value * > queued;
-            for (const auto &handle : roots) {
-                queued.insert(handle);
-            }
-            bool changed = false;
-            for (size_t next = 0; next < roots.size(); ++next) {
-                auto *root = llvm::dyn_cast_or_null< llvm::Instruction >(static_cast< llvm::Value * >(roots[next]));
-                if (root == nullptr || root->use_empty()) {
-                    continue;
-                }
-                if (read_root(root)) {
-                    changed = true;
-                    continue;
-                }
-                if (!descend) {
-                    continue;
-                }
-                for (llvm::Value *operand : root->operands()) {
-                    auto *inner = llvm::dyn_cast< llvm::Instruction >(operand);
-                    if (inner != nullptr && IsRealInputRoot(*inner) && queued.insert(inner).second) {
-                        roots.emplace_back(inner);
-                    }
-                }
-            }
-            return changed;
-        }
-
-        // `CobraPassOptions::real_inputs_only`: the roots of the function's integer
-        // arithmetic - each value something other than that arithmetic reads, and
-        // each a comparison reads - in program order.
-        std::vector< llvm::WeakTrackingVH > BoundaryRoots(llvm::Function &f) {
-            std::vector< llvm::WeakTrackingVH > roots;
-            for (auto &inst : llvm::instructions(f)) {
-                if (!IsRealInputRoot(inst)) {
-                    continue;
-                }
-                const bool boundary = llvm::any_of(inst.users(), [](const llvm::User *user) {
-                    const auto *reader = llvm::dyn_cast< llvm::Instruction >(user);
-                    return reader == nullptr || llvm::isa< llvm::ICmpInst >(reader) || !IsRealInputRoot(*reader);
-                });
-                if (boundary) {
-                    roots.emplace_back(&inst);
-                }
-            }
-            return roots;
-        }
-
         // A comparison of a tree over one value with a constant, true for exactly
         // one value of it, is the equality with that value; false for exactly one,
         // the inequality. Protectors compare a value with a constant this way so
@@ -5939,8 +5671,8 @@ namespace cobra {
         // held whole (`SharedCutMbaCandidate`), which is how `(f - l - 32) |
         // (32 - (f - l))` is a test of the one value `f - l`.
         bool ReadComparisonsAsEqualities(
-            llvm::Function &f, const CobraPassOptions &options, uint64_t options_tag,
-            const DemandedMaskFn &demanded
+            llvm::Function &f, const llvm::DominatorTree &dominators, const CobraPassOptions &options,
+            uint64_t options_tag, const DemandedMaskFn &demanded
         ) {
             if (!options.z3_verify) {
                 return false;
@@ -5959,7 +5691,6 @@ namespace cobra {
             // point and the masked equalities, so that a comparison read before
             // them is read again.
             const uint64_t tag = options_tag ^ 0x45514C5245414449ULL;
-            llvm::DominatorTree dominators(f);
             std::mt19937_64 random(0x4C494E4553ULL);
             bool changed = false;
             for (auto *cmp : comparisons) {
@@ -6441,7 +6172,8 @@ namespace cobra {
         // whatever that arm chooses, so the arm kept is poison only where the
         // `select` was.
         bool ReadSelectsUnderTheirDemandedBits(
-            llvm::Function &f, const CobraPassOptions &options, uint64_t options_tag
+            llvm::Function &f, llvm::DominatorTree &dominators, const CobraPassOptions &options,
+            uint64_t options_tag
         ) {
             if (!options.z3_verify) {
                 return false;
@@ -6462,7 +6194,6 @@ namespace cobra {
             }
             const uint64_t tag = options_tag ^ 0x41524D5352454144ULL;
             llvm::AssumptionCache assumptions(f);
-            llvm::DominatorTree dominators(f);
             std::optional< llvm::DemandedBits > demanded;
             llvm::SmallPtrSet< const llvm::Value *, 32 > never_undef;
             std::mt19937_64 random(0x434F4252414D53ULL);
@@ -6701,8 +6432,9 @@ namespace cobra {
         const BitIntrinsicsRead bit_intrinsics(options_.read_bit_intrinsics);
 
         // Before anything reads the function: the rewrite changes no block.
+        auto &fn_dominators = AM.getResult< llvm::DominatorTreeAnalysis >(f);
         const bool armed   = ReadArmsUnderTheirCondition(f, options_.unblock_shared_values);
-        const bool widened = WidenExtendedBitwise(f, options_.unblock_shared_values);
+        const bool widened = WidenExtendedBitwise(f, fn_dominators, options_.unblock_shared_values);
         const bool hoisted = options_.constant_product_reading != ConstantProductReading::kLinear
             && HoistConstantFactors(f, options_.unblock_shared_values);
         const bool narrowed = NarrowWideProducts(f, options_.narrow_wide_products);
@@ -6720,7 +6452,7 @@ namespace cobra {
         // for others of the same value.
         std::optional< SharedConstantProducts > shared_products;
         if (options_.constant_product_reading == ConstantProductReading::kSharedLeaf) {
-            shared_products.emplace(f, AM.getResult< llvm::DominatorTreeAnalysis >(f));
+            shared_products.emplace(f, fn_dominators);
             if (!shared_products->Any()) {
                 shared_products.reset();
             }
@@ -6742,44 +6474,10 @@ namespace cobra {
             }
         });
 
-        // `real_inputs_only`: every root read over its real inputs, then the
-        // readings of what the rewrites left, as at the end of a run below.
-        if (options_.real_inputs_only && options_.z3_verify) {
-            changed |= ReadRootsOverRealInputs(f, BoundaryRoots(f), options_, options_tag, /*descend=*/true);
-            for (auto &inst : llvm::make_early_inc_range(llvm::instructions(f))) {
-                if (auto *select = llvm::dyn_cast< llvm::SelectInst >(&inst);
-                    select != nullptr && select->getTrueValue() == select->getFalseValue())
-                {
-                    select->replaceAllUsesWith(select->getTrueValue());
-                    select->eraseFromParent();
-                    changed = true;
-                }
-            }
-#ifdef COBRA_HAS_Z3
-            changed |= ReadSelectsUnderTheirDemandedBits(f, options_, options_tag);
-            changed |= ReadComparisonsAsEqualities(f, options_, options_tag, {});
-#endif
-            stats.nanoseconds = since(run_begin);
-            MergeStatistics(stats);
-            if (!changed) {
-                return llvm::PreservedAnalyses::all();
-            }
-            llvm::PreservedAnalyses preserved;
-            preserved.preserveSet< llvm::CFGAnalyses >();
-            return preserved;
-        }
-
         DemandedBitsOracle demanded_bits(f, stats, AM, options_.check_demanded_bits);
         const DemandedMaskFn demanded = [&](llvm::Instruction *inst) {
             return demanded_bits.MaskOf(inst);
         };
-
-        // `real_input_reading`: the roots the collections below turn down for
-        // the count of their leaves, read over their real inputs once the run
-        // is over.
-        std::vector< llvm::WeakTrackingVH > wide_roots;
-        SetWideRootSink(options_.real_input_reading ? &wide_roots : nullptr);
-        const auto stop_sinking = llvm::make_scope_exit([] { SetWideRootSink(nullptr); });
 
         const auto detect_begin = std::chrono::steady_clock::now();
         auto candidates = DetectMbaCandidates(
@@ -7065,78 +6763,60 @@ namespace cobra {
             // Every list is built before any is queued: pushing can
             // reallocate `candidates`, and `cand` is a reference into it.
             const auto requeue_retries = [&] {
+                const bool full_root      = cand.node_limit == 0;
+                const bool boolean_groups = cand.node_limit == kBooleanCutLimit && options_.affine_reading;
+                const bool more_shared    = IsSharedCutLimit(cand.node_limit);
+                const bool more_recut     = cand.node_limit > 0 && cand.node_limit < options_.max_recut_nodes;
+                // Only full roots start retry ladders; shared-cut and recut rungs advance
+                // strictly along their own ladder without cross-spawning other cut families.
+                if (!full_root && !boolean_groups && !more_shared && !more_recut) {
+                    return;
+                }
                 const auto retry_begin = std::chrono::steady_clock::now();
-                // The slice first. Every other rung re-reads the root at its
-                // own width, so none of them can reach an identity the
-                // obfuscator wrote across an extension; and the slice is decided
-                // by a proof about the root rather than by a search for a
-                // rewrite, so a root that is not an extension of its low bits
-                // costs probes and nothing else.
                 const auto slice_begin = std::chrono::steady_clock::now();
                 std::vector< MBACandidate > slices;
-                // The question is asked of the root as collected, and then of
-                // its exact reading: a sign extension written as a `select` on
-                // the sign of the narrow value is no extension of anything
-                // while that `select` is a free leaf, and one exactly when its
-                // narrow comparison is read (`SliceToRead`). The exact reading
-                // only answers the question; it is never searched itself, so
-                // no rewrite spells a narrow condition anew at the tree width,
-                // apart from the very `icmp` the rest of the function shares.
                 const MBACandidate *claimed = &cand;
-                auto read                   = SliceToRead(cand, options_, stats);
+                std::optional< std::pair< uint32_t, SliceExtension > > read;
                 std::vector< MBACandidate > exact;
+                if (full_root) {
+                    read = SliceToRead(cand, options_, stats);
 #ifdef COBRA_HAS_Z3
-                if (!read && options_.boolean_variables && options_.z3_verify && HoldsComparisonLeaf(cand)) {
-                    exact = ExactNarrowReadingMbaCandidate(
-                        cand, options_.min_ast_size, options_.max_vars, options_tag,
-                        options_.cost_model, options_.max_tree_nodes, demanded
-                    );
-                }
-#endif
-                for (const auto &reading : exact) {
-                    if ((read = SliceToRead(cand, options_, stats, &reading))) {
-                        claimed = &reading;
-                        break;
+                    if (!read && options_.boolean_variables && options_.z3_verify && HoldsComparisonLeaf(cand)) {
+                        exact = ExactNarrowReadingMbaCandidate(
+                            cand, options_.min_ast_size, options_.max_vars, options_tag,
+                            options_.cost_model, options_.max_tree_nodes, demanded
+                        );
                     }
-                }
-                if (read) {
-                    slices = SliceMbaCandidate(
-                        cand, read->first, read->second, options_.min_ast_size, options_.max_vars,
-                        options_tag, options_.cost_model, options_.max_tree_nodes, demanded
-                    );
-                    if (!slices.empty()) {
-                        const auto claim =
-                            std::make_shared< const ExtensionClaim >(ExtensionClaim{
-                                .expr = std::shared_ptr< const Expr >(CloneExpr(*claimed->expr)),
-                                .bitwidth  = claimed->bitwidth,
-                                .vars      = static_cast< uint32_t >(claimed->var_names.size()),
-                                .tree_size = static_cast< uint32_t >(claimed->tree_size) });
-                        for (auto &slice : slices) {
-                            slice.extension_claim = claim;
+#endif
+                    for (const auto &reading : exact) {
+                        if ((read = SliceToRead(cand, options_, stats, &reading))) {
+                            claimed = &reading;
+                            break;
+                        }
+                    }
+                    if (read) {
+                        slices = SliceMbaCandidate(
+                            cand, read->first, read->second, options_.min_ast_size, options_.max_vars,
+                            options_tag, options_.cost_model, options_.max_tree_nodes, demanded
+                        );
+                        if (!slices.empty()) {
+                            const auto claim =
+                                std::make_shared< const ExtensionClaim >(ExtensionClaim{
+                                    .expr = std::shared_ptr< const Expr >(CloneExpr(*claimed->expr)),
+                                    .bitwidth  = claimed->bitwidth,
+                                    .vars      = static_cast< uint32_t >(claimed->var_names.size()),
+                                    .tree_size = static_cast< uint32_t >(claimed->tree_size) });
+                            for (auto &slice : slices) {
+                                slice.extension_claim = claim;
+                            }
                         }
                     }
                 }
                 stats.slice_nanoseconds += since(slice_begin);
 
-                // Then the same question about one group of the root's sum. A
-                // base added into the sum is enough to refuse the slice above -
-                // the high bits of `base + 136 + sext(e)` are the base's, so
-                // the root is the extension of nothing - while the part
-                // standing on `e` is a sign extension and reads as `e` at 32
-                // bits. The groups that share no leaf come apart, and the
-                // question is asked of each (`SumGroupSliceMbaCandidates`).
-                //
-                // Only when the slice of the whole root found nothing: a root
-                // that *is* an extension of its low bits is already the
-                // smaller problem, and splitting its sum would hand the search
-                // the same identity with a residual to add back.
                 const auto sum_begin = std::chrono::steady_clock::now();
                 std::vector< MBACandidate > groups;
-                // And of the boolean cut's sum, with the affine reading: there a
-                // carry picked by a narrow comparison joins the group of the value
-                // it tests (`SumGroupSliceMbaCandidates`).
-                const bool boolean_groups = cand.node_limit == kBooleanCutLimit && options_.affine_reading;
-                if (slices.empty() && (cand.node_limit == 0 || boolean_groups)) {
+                if (slices.empty() && (full_root || boolean_groups)) {
                     ++stats.sum_group_roots;
                     groups = SumGroupSliceMbaCandidates(
                         cand, options_.min_ast_size, options_.max_vars, options_tag,
@@ -7146,11 +6826,6 @@ namespace cobra {
                                     return read;
                                 }
                             }
-                            // With the affine reading, a group that is an affine
-                            // function of its own leaves is read whole: a sum the
-                            // obfuscator wrote through halvings and a carry, added
-                            // to summands over other leaves that are no such
-                            // function, is one only on its own.
                             if (options_.affine_reading && AffineGroup(group)) {
                                 return std::make_pair(group.bitwidth, SliceExtension::kNone);
                             }
@@ -7165,18 +6840,9 @@ namespace cobra {
                 }
                 stats.sum_group_nanoseconds += since(sum_begin);
 
-                // The boolean cut (`boolean_variables`): the root with its
-                // narrow comparisons taken in, so that the reading of its
-                // conditions as variables can prove one of them the same as a
-                // sign computed from the values it compares.
                 std::vector< MBACandidate > boolean;
 #ifdef COBRA_HAS_Z3
-                if (options_.boolean_variables && options_.z3_verify) {
-                    // Also for a `select` leaf on a narrow comparison: a carry the
-                    // obfuscator picks by comparing a narrow value and adds into
-                    // halvings of its extension is a free bit to every other
-                    // reading of the root. Its cut takes only a rewrite that
-                    // compares nothing (`comparison_free_only`).
+                if (full_root && options_.boolean_variables && options_.z3_verify) {
                     const bool reads   = ReadsConditions(cand);
                     const bool selects = !reads && HoldsComparisonLeaf(cand);
                     if (reads || selects) {
@@ -7191,34 +6857,23 @@ namespace cobra {
                 }
 #endif
 
-                // The boundary cut: it is the one reading of the root
-                // the ladder below cannot reach, and it costs a single solve.
-                auto boundary = BoundaryCutMbaCandidate(
+                auto boundary = full_root ? BoundaryCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
-                );
+                ) : std::vector< MBACandidate >{};
                 stats.boundary_nanoseconds += since(retry_begin);
-                // Then the reading that keeps what the tree reads more than
-                // once whole: the one that can answer with a value the
-                // function already holds.
                 const auto shared_begin = std::chrono::steady_clock::now();
-                auto shared = SharedCutMbaCandidate(
+                auto shared = (full_root || more_shared) ? SharedCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_.max_shared_cuts,
                     options_tag, options_.cost_model, options_.max_tree_nodes, demanded
-                );
+                ) : std::vector< MBACandidate >{};
                 stats.shared_nanoseconds += since(shared_begin);
-                // And the one that holds what the tree extends whole
-                // (`ExtensionCutMbaCandidate`), next to the shared values.
-                auto extension = ExtensionCutMbaCandidate(
+                auto extension = full_root ? ExtensionCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
-                );
-                // And, with `unblock_shared_values`, the root read under the bits
-                // each of its readers demands that demand less than all of them do
-                // (`ReaderMbaCandidates`): a value another reader reads whole is no
-                // reason for this one not to get its simpler form.
+                ) : std::vector< MBACandidate >{};
                 std::vector< MBACandidate > readers;
-                if (options_.unblock_shared_values && cand.node_limit == 0 && cand.reader_uses.empty()
+                if (full_root && options_.unblock_shared_values && cand.reader_uses.empty()
                     && cand.root->getType()->isIntegerTy() && cand.root->getType()->getIntegerBitWidth() <= 64
                     && !cand.root->hasOneUse())
                 {
@@ -7236,8 +6891,6 @@ namespace cobra {
                             found->second.push_back(&use);
                         }
                     }
-                    // A use demanding a subset of another mask's bits is served by
-                    // that reading too.
                     for (auto &[mask, uses] : masks) {
                         for (llvm::Use &use : cand.root->uses()) {
                             const uint64_t other = demanded_bits.MaskOfUse(use) & whole;
@@ -7257,29 +6910,20 @@ namespace cobra {
                                      << readers.size() << " reading(s)\n";
                     }
                 }
-                // And the one that holds a leaf's own shift whole
-                // (`ShiftedLeafCutMbaCandidate`): a mixing step reads a value
-                // and that value shifted, which is two variables and not one.
-                auto shifted = ShiftedLeafCutMbaCandidate(
+                auto shifted = full_root ? ShiftedLeafCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
-                );
+                ) : std::vector< MBACandidate >{};
                 const auto recut_begin = std::chrono::steady_clock::now();
-                auto recuts = RecutMbaCandidate(
+                auto recuts = (full_root || more_recut) ? RecutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_.max_recut_nodes,
                     options_.max_recut_vars, options_tag, options_.cost_model, demanded
-                );
+                ) : std::vector< MBACandidate >{};
                 stats.recut_nanoseconds += since(recut_begin);
                 const auto inner_begin = std::chrono::steady_clock::now();
 
-                // Only a full collection speaks for what the tree holds. A
-                // re-cut is another view of the same root, not a different set
-                // of sub-expressions: its inner roots are a subset of the ones
-                // the full candidate already handed back, so descending again
-                // from every rung of the ladder re-queues the same trees over
-                // and over.
                 llvm::SmallVector< llvm::Instruction *, 8 > fresh;
-                if (cand.node_limit == 0) {
+                if (full_root) {
                     for (auto *inner : cand.inner_roots) {
                         if (!attempted.contains({ inner, 0u })) {
                             fresh.push_back(inner);
@@ -7797,6 +7441,36 @@ namespace cobra {
             reuse.replaced   = &replaced_roots;
             if (cand.poison_reaches_root) {
                 poisons_root.insert(cand.tree.begin(), cand.tree.end());
+            } else {
+                // Even when a tree spans a `select` or `freeze`, instructions above
+                // that barrier still unconditionally propagate poison to `cand.root`
+                // and may safely be reused with their existing flags.
+                const llvm::SmallPtrSet< const llvm::Instruction *, 32 > tree_insts(
+                    cand.tree.begin(), cand.tree.end()
+                );
+                llvm::SmallVector< const llvm::Instruction *, 32 > work{ cand.root };
+                while (!work.empty()) {
+                    const auto *cur = work.pop_back_val();
+                    if (!tree_insts.contains(cur) || !poisons_root.insert(cur).second) {
+                        continue;
+                    }
+                    if (llvm::isa< llvm::FreezeInst >(cur) || llvm::isa< llvm::PHINode >(cur)) {
+                        continue;
+                    }
+                    if (const auto *sel = llvm::dyn_cast< llvm::SelectInst >(cur)) {
+                        if (const auto *cond = llvm::dyn_cast< llvm::Instruction >(sel->getCondition())) {
+                            work.push_back(cond);
+                        }
+                        continue;
+                    }
+                    for (const llvm::Value *op : cur->operands()) {
+                        if (const auto *op_inst = llvm::dyn_cast< llvm::Instruction >(op)) {
+                            work.push_back(op_inst);
+                        }
+                    }
+                }
+            }
+            if (!poisons_root.empty()) {
                 reuse.poisons_root = &poisons_root;
             }
 
@@ -7996,7 +7670,10 @@ namespace cobra {
                 // InstCombine split it back into the chain the next run read again.
                 const size_t rebuilt_gep = ByteGepOf(cand.root) != nullptr ? 1 : 0;
                 cost = emitted.size() + charged + rebuilt_gep;
-                if (cost < budget || !two_valued) {
+                const bool emitted_select = llvm::any_of(emitted, [](const llvm::Instruction *inst) {
+                    return llvm::isa< llvm::SelectInst >(inst);
+                });
+                if (cost < budget || !two_valued || !emitted_select) {
                     break;
                 }
             }
@@ -8052,14 +7729,12 @@ namespace cobra {
                     ++stats.proved_over_budget;
                     stats.proved_over_budget_nanoseconds += spent;
                 }
-                // Not recorded against the tree: the rewrite exists, and what
-                // it costs depends on more than the tree - which instructions
-                // the function already holds to read, which leaves need a
-                // freeze, how many of the tree's instructions die with the
-                // root. A later run may find it fits; the outcome cache keeps
-                // the search from being paid again.
-                left_for_later = true;
+                // Under `kTreeInstructions`, cost depends solely on the tree itself;
+                // under `kDyingInstructions`, `dying.size()` is folded into the tree's
+                // fingerprint. Recording the rejection avoids rebuilding and discarding
+                // millions of identical over-budget rewrites across subsequent pass runs.
                 account(false);
+                record_rejection();
                 requeue_retries();
                 continue;
             }
@@ -8371,7 +8046,6 @@ namespace cobra {
                 });
             }
             changed = true;
-            demanded_bits.Invalidate();
 
             // The replacement is itself an MBA tree the detector will find next
             // run, and re-solving it almost always just reproves that CoBRA's
@@ -8495,11 +8169,6 @@ namespace cobra {
             llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
         }
 
-        SetWideRootSink(nullptr);
-        if (options_.real_input_reading && ReadRootsOverRealInputs(f, wide_roots, options_, options_tag, false)) {
-            changed = true;
-        }
-
         // A `select` the rewrites left with one value on both arms is that value:
         // an arm proved equal to the other is answered with the instruction the
         // function already holds for it.
@@ -8516,14 +8185,14 @@ namespace cobra {
 #ifdef COBRA_HAS_Z3
         // Over what the rewrites above left: a `select` whose arms agree on the
         // bits its readers read is either arm.
-        if (ReadSelectsUnderTheirDemandedBits(f, options_, options_tag)) {
+        if (ReadSelectsUnderTheirDemandedBits(f, fn_dominators, options_, options_tag)) {
             changed = true;
         }
         // Last: the comparisons that test a tree over one value for equality
         // in disguise. Every bit of the tested
         // value is taken as read - the demanded bits were taken before the
         // rewrites.
-        if (ReadComparisonsAsEqualities(f, options_, options_tag, {})) {
+        if (ReadComparisonsAsEqualities(f, fn_dominators, options_, options_tag, {})) {
             changed = true;
         }
 #endif

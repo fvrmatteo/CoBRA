@@ -136,7 +136,7 @@ namespace cobra {
         // loop, which is how a leaf identity came to depend on `COBRA_THREADS`.
         std::vector< uint32_t > leaf_widths;
         std::vector< std::string > var_names;
-        std::vector< uint64_t > sig;
+        mutable std::vector< uint64_t > sig;
         uint32_t bitwidth;
         std::unique_ptr< Expr > expr;
         Evaluator evaluator;
@@ -514,7 +514,10 @@ namespace cobra {
     // operation rather than in a value nothing computes, is appended to `sink`,
     // for a reading over the values the root really reads
     // (`CobraPassOptions::real_input_reading`). Null stops it.
-    void SetWideRootSink(std::vector< llvm::WeakTrackingVH > *sink);
+    // Materializes `cand.sig` (the 2^num_vars Boolean-cube truth table) lazily on
+    // first demand using `cand.evaluator`, avoiding 2^N evaluation on cache hits,
+    // skipped loop-carried candidates, and affine/subterm fast paths.
+    const std::vector< uint64_t > &EnsureSignature(const MBACandidate &cand);
 
     std::vector< MBACandidate > DetectMbaCandidates(
         llvm::Function &f, uint32_t min_ast_size, uint32_t max_vars, uint64_t options_tag,

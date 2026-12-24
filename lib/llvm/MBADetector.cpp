@@ -1,6 +1,4 @@
 #include "MBADetector.h"
-#include "RealInputReading.h"
-#include "cobra/core/BitWidth.h"
 #include "cobra/core/BitWidth.h"
 #include "cobra/core/Expr.h"
 #include "cobra/core/ExprTraversal.h"
@@ -1402,13 +1400,22 @@ namespace cobra {
                     // arm as much as an `add` is. If so, treat the phi as
                     // transparent and follow the first arm.
                     bool all_mba = phi->getNumIncomingValues() > 0;
+                    const llvm::Value *first_inc = all_mba ? phi->getIncomingValue(0) : nullptr;
+                    const auto *first_inst = llvm::dyn_cast_or_null< llvm::Instruction >(first_inc);
+                    const auto *first_ci   = llvm::dyn_cast_or_null< llvm::ConstantInt >(first_inc);
                     for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
                         auto *inc = phi->getIncomingValue(i);
-                        if (llvm::isa< llvm::ConstantInt >(inc)) {
+                        if (auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inc)) {
+                            if (first_ci == nullptr || first_ci->getValue() != ci->getValue()) {
+                                all_mba = false;
+                                break;
+                            }
                             continue;
                         }
                         auto *inc_inst = llvm::dyn_cast< llvm::Instruction >(inc);
-                        if ((inc_inst == nullptr) || !IsMbaInstruction(inc_inst)
+                        if ((inc_inst == nullptr) || first_inst == nullptr
+                            || inc_inst->getOpcode() != first_inst->getOpcode()
+                            || !IsMbaInstruction(inc_inst)
                             || !FitsTreeWidth(inc_inst, bw, narrow_comparisons))
                         {
                             all_mba = false;
@@ -1453,7 +1460,8 @@ namespace cobra {
         // the bits within that width count, and a leaf nothing is known about
         // carries nothing.
         std::vector< LeafBits > LeafBitsOf(
-            const std::vector< llvm::Value * > &leaves, uint32_t bw, const llvm::DataLayout &layout
+            const std::vector< llvm::Value * > &leaves, uint32_t bw, const llvm::DataLayout &layout,
+            const llvm::Instruction *ctx = nullptr
         ) {
             std::vector< LeafBits > facts(leaves.size());
             for (size_t i = 0; i < leaves.size(); ++i) {
@@ -1461,7 +1469,7 @@ namespace cobra {
                 if (!leaf->getType()->isIntegerTy() || leaf->getType()->getIntegerBitWidth() > 64) {
                     continue;
                 }
-                const llvm::KnownBits known = llvm::computeKnownBits(leaf, layout);
+                const llvm::KnownBits known = llvm::computeKnownBits(leaf, layout, 0, nullptr, ctx);
                 const uint32_t narrow      = NarrowWidth(leaf, bw);
                 const uint64_t own         = (narrow == 0 ? Bitmask(bw) : Bitmask(narrow));
                 facts[i].zero              = known.Zero.getZExtValue() & own;
@@ -2022,17 +2030,6 @@ namespace cobra {
         };
 
         // `COBRA_DETECT_DEBUG=1`: why a root was not offered as a candidate.
-        //
-        // A root that is never built into a candidate is invisible afterwards:
-        // it carries no fingerprint, so it cannot be told from one that was
-        // examined and left alone, and it never reaches the re-cut ladder
-        // either, because that is driven from a rejection. Naming the gate is
-        // what turns "CoBRA did not simplify this" into something to act on.
-        std::vector< llvm::WeakTrackingVH > *&WideRootSink() {
-            static thread_local std::vector< llvm::WeakTrackingVH > *sink = nullptr;
-            return sink;
-        }
-
         void DeclinedRoot(
             const llvm::Instruction &root, llvm::StringRef gate, size_t tree, size_t leaves
         ) {
@@ -2042,6 +2039,32 @@ namespace cobra {
             }
             llvm::errs() << "cobra: declined root" << root << ": " << gate << " (tree " << tree
                          << ", leaves " << leaves << ")\n";
+        }
+
+        // Whether `v` is piecewise-linear as a multiplier factor: a `select` between two
+        // integer constants or a provably `{0, 1}` value (`zext i1`, `and x, 1`, or
+        // `KnownBits` with all bits above bit 0 known zero). Multiplying by such a factor
+        // is linear on each branch, not a general variable-by-variable polynomial.
+        bool IsPiecewiseLinearFactor(
+            const llvm::Value *v, const llvm::DataLayout &dl, const llvm::Instruction *ctx
+        ) {
+            if (const auto *sel = llvm::dyn_cast< llvm::SelectInst >(v)) {
+                return llvm::isa< llvm::ConstantInt >(sel->getTrueValue())
+                    && llvm::isa< llvm::ConstantInt >(sel->getFalseValue());
+            }
+            if (const auto *zext = llvm::dyn_cast< llvm::ZExtInst >(v);
+                zext != nullptr && zext->getSrcTy()->isIntegerTy(1))
+            {
+                return true;
+            }
+            if (v->getType()->isIntegerTy() && v->getType()->getIntegerBitWidth() <= 64) {
+                const llvm::KnownBits known = llvm::computeKnownBits(v, dl, 0, nullptr, ctx);
+                const uint32_t w            = v->getType()->getIntegerBitWidth();
+                if (w > 1 && known.Zero.countLeadingOnes() >= w - 1) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // The multiplications in the tree whose operands both depend on a
@@ -2118,7 +2141,12 @@ namespace cobra {
                 const bool lhs_dep = depends_on_var.lookup(inst->getOperand(0));
                 const bool rhs_dep = depends_on_var.lookup(inst->getOperand(1));
                 if (lhs_dep && rhs_dep) {
-                    products.push_back(inst);
+                    const auto &dl = root->getModule()->getDataLayout();
+                    if (!IsPiecewiseLinearFactor(inst->getOperand(0), dl, inst)
+                        && !IsPiecewiseLinearFactor(inst->getOperand(1), dl, inst))
+                    {
+                        products.push_back(inst);
+                    }
                 }
             }
             return products;
@@ -3420,9 +3448,6 @@ namespace cobra {
                 }
                 if (over_cap()) {
                     DeclinedRoot(inst, "more leaves than max_vars", tree_insts.size(), leaves.size());
-                    if (WideRootSink() != nullptr) {
-                        WideRootSink()->emplace_back(&inst);
-                    }
                     // `COBRA_DETECT_LEAVES=1`: what those leaves are, and how many phis the
                     // collection read through as the computation of their arms.
                     static const bool leaf_kinds = std::getenv("COBRA_DETECT_LEAVES") != nullptr;
@@ -3453,20 +3478,6 @@ namespace cobra {
                     continue;
                 }
 
-                // A whole collection that stopped at an operation rather than at a
-                // value nothing computes - its node budget, a 128-bit product, a
-                // value held aside - is over variables that are not independent:
-                // read again over the values it really reads once the run is over.
-                if (WideRootSink() != nullptr && max_nodes == 0 && !cut_arith_under_bitwise && shared_cut == nullptr
-                    && slice == nullptr && sum_group == nullptr && !boolean_cut && narrow == NarrowReading::kNone
-                    && llvm::any_of(leaves, [](const llvm::Value *leaf) {
-                           const auto *operation = llvm::dyn_cast< llvm::Instruction >(leaf);
-                           return operation != nullptr && IsRealInputOperation(*operation);
-                       }))
-                {
-                    WideRootSink()->emplace_back(&inst);
-                }
-
                 // What is known of the leaves' bits is read into the tree as a
                 // mask on each such leaf, so it counts toward the size of the
                 // expression the tree stands for: `(v ^ C) + v` is two
@@ -3474,7 +3485,7 @@ namespace cobra {
                 // five-node expression `((v & C) ^ C) + (v & C)`, which is the
                 // one worth the solver's time.
                 const std::vector< LeafBits > leaf_bits =
-                    LeafBitsOf(leaves, bw, inst.getModule()->getDataLayout());
+                    LeafBitsOf(leaves, bw, inst.getModule()->getDataLayout(), &inst);
                 const size_t informative_leaves = static_cast< size_t >(
                     std::count_if(leaf_bits.begin(), leaf_bits.end(), [](const LeafBits &bits) {
                         return bits.Informative();
@@ -3555,9 +3566,16 @@ namespace cobra {
                 // which is written for the full tree — compares two different
                 // things, and it is only ever built because the full tree has
                 // already been tried and rejected in this very run.
-                const MbaFingerprint fingerprint = WithDemandedMask(
+                MbaFingerprint fingerprint = WithDemandedMask(
                     FingerprintTree(&inst, leaves, tree_set, phi_redirects, leaf_bits), demanded_mask, bw
                 );
+                if (cost_model == MbaCostModel::kDyingInstructions) {
+                    // Under dying-instructions pricing, fold `dying.size()` into the
+                    // fingerprint so a root priced out now is skipped while its uses are
+                    // unchanged, and automatically re-examined if another reader dies.
+                    fingerprint.structure ^=
+                        (static_cast< uint64_t >(dying.size()) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+                }
                 // `COBRA_FINGERPRINT=off` examines every tree again, however
                 // it was left. The record says "this exact tree was examined
                 // under these options", not "and there is nothing to find", so
@@ -3575,22 +3593,13 @@ namespace cobra {
                     continue;
                 }
 
-                const auto num_vars  = static_cast< uint32_t >(leaves.size());
-                const size_t sig_len = 1ULL << num_vars;
-                std::vector< uint64_t > sig(sig_len);
-
+                const auto num_vars = static_cast< uint32_t >(leaves.size());
+                // Truth-table signature is computed lazily (`EnsureSignature`) ONLY when
+                // a candidate misses OutcomeCache and reaches the Boolean-cube search,
+                // avoiding O(2^num_vars) evaluation during candidate detection and recuts.
                 auto plan = std::make_shared< const TreeEvalPlan >(
                     TreeEvalPlan::Build(&inst, leaves, bw, phi_redirects, leaf_bits)
                 );
-
-                std::vector< uint64_t > inputs(num_vars);
-                std::vector< uint64_t > slots(plan->SlotCount());
-                for (size_t i = 0; i < sig_len; ++i) {
-                    for (uint32_t v = 0; v < num_vars; ++v) {
-                        inputs[v] = (i >> v) & 1;
-                    }
-                    sig[i] = plan->Evaluate(inputs.data(), num_vars, slots);
-                }
 
                 // Names are how a solved rewrite's variables are matched back
                 // to leaves (`TryBuildVarSupport`), so no two may be the same:
@@ -3686,7 +3695,7 @@ namespace cobra {
                                   .leaf_bits   = leaf_bits,
                                   .leaf_widths = LeafWidthsOf(leaves_copy, bw),
                                   .var_names   = std::move(var_names),
-                                  .sig         = std::move(sig),
+                                  .sig         = {},
                                   .bitwidth    = bw,
                                   .expr        = std::move(expr),
                                   .evaluator   = std::move(evaluator),
@@ -3904,7 +3913,24 @@ namespace cobra {
         return widest;
     }
 
-    void SetWideRootSink(std::vector< llvm::WeakTrackingVH > *sink) { WideRootSink() = sink; }
+    const std::vector< uint64_t > &EnsureSignature(const MBACandidate &cand) {
+        const auto num_vars = static_cast< uint32_t >(cand.var_names.size());
+        const size_t sig_len = num_vars <= 20 ? (size_t{ 1 } << num_vars) : 0;
+        if (!cand.sig.empty() || sig_len == 0) {
+            return cand.sig;
+        }
+        cand.sig.resize(sig_len);
+        std::vector< uint64_t > inputs(num_vars);
+        // Copy Evaluator closure locally so concurrent or const calls stay safe.
+        Evaluator eval = cand.evaluator;
+        for (size_t i = 0; i < sig_len; ++i) {
+            for (uint32_t v = 0; v < num_vars; ++v) {
+                inputs[v] = (i >> v) & 1;
+            }
+            cand.sig[i] = eval(inputs);
+        }
+        return cand.sig;
+    }
 
     std::vector< MBACandidate > DetectMbaCandidates(
         llvm::Function &f, uint32_t min_ast_size, uint32_t max_vars, uint64_t options_tag,
@@ -4634,7 +4660,7 @@ namespace cobra {
         const llvm::DenseSet< llvm::Value * > tree_set(tree_insts.begin(), tree_insts.end());
         return FingerprintTree(
             inst, leaves, tree_set, phi_redirects,
-            LeafBitsOf(leaves, bw, inst->getModule()->getDataLayout())
+            LeafBitsOf(leaves, bw, inst->getModule()->getDataLayout(), inst)
         );
     }
 

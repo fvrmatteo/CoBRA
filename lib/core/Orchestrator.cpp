@@ -340,19 +340,33 @@ namespace cobra {
     }
 
     void Worklist::Push(WorkItem item) {
-        items_.push_back(std::move(item));
+        items_.push_back(Entry{ next_seq_++, std::move(item) });
+        std::push_heap(items_.begin(), items_.end(), [](const Entry &a, const Entry &b) {
+            // std::push_heap puts the largest element at front; return true when `b`
+            // has strictly better priority than `a` (or equal priority and earlier seq).
+            if (IsBetterPriority(a.item, b.item)) {
+                return false;
+            }
+            if (IsBetterPriority(b.item, a.item)) {
+                return true;
+            }
+            return a.seq > b.seq;
+        });
         high_water_ = std::max(high_water_, items_.size());
     }
 
     WorkItem Worklist::Pop() {
-        size_t best = 0;
-        for (size_t i = 1; i < items_.size(); ++i) {
-            if (IsBetterPriority(items_[i], items_[best])) {
-                best = i;
+        std::pop_heap(items_.begin(), items_.end(), [](const Entry &a, const Entry &b) {
+            if (IsBetterPriority(a.item, b.item)) {
+                return false;
             }
-        }
-        WorkItem result = std::move(items_[best]);
-        items_.erase(items_.begin() + static_cast< ptrdiff_t >(best));
+            if (IsBetterPriority(b.item, a.item)) {
+                return true;
+            }
+            return a.seq > b.seq;
+        });
+        WorkItem result = std::move(items_.back().item);
+        items_.pop_back();
         return result;
     }
 
@@ -436,10 +450,12 @@ namespace cobra {
 
     std::optional< PassId > SelectNextPass(
         const WorkItem &item, const OrchestratorPolicy &policy, uint32_t verifications_used,
-        const PassAttemptCache &cache
+        const PassAttemptCache &cache, const StateFingerprint *precomputed_fp
     ) {
         auto kind = GetStateKind(item.payload);
-        auto fp   = ComputeFingerprint(item, 64);
+        const StateFingerprint computed_fp =
+            precomputed_fp != nullptr ? StateFingerprint{} : ComputeFingerprint(item, 64);
+        const StateFingerprint &fp = precomputed_fp != nullptr ? *precomputed_fp : computed_fp;
 
         // 1. Candidate → kVerifyCandidate
         if (kind == StateKind::kCandidateExpr) {
@@ -1775,7 +1791,8 @@ namespace cobra {
             // kExtractProductCore, which belongs to no disableable family (a
             // static_assert beside DisabledPassMask holds that).
             item.attempted_mask |= policy.disabled_passes;
-            auto pass_id         = SelectNextPass(item, policy, verifications, cache);
+            auto fp              = ComputeFingerprint(item, context.bitwidth);
+            auto pass_id         = SelectNextPass(item, policy, verifications, cache, &fp);
             if (!pass_id) {
                 if (item.group_id.has_value()) {
                     auto resolved = ReleaseHandle(context.competition_groups, *item.group_id);
@@ -1786,8 +1803,7 @@ namespace cobra {
                 continue;
             }
 
-            // Compute pre-attempt fingerprint, record attempt
-            auto fp              = ComputeFingerprint(item, context.bitwidth);
+            // Record pre-attempt pass
             item.attempted_mask |= Bit(*pass_id);
             COBRA_TRACE(
                 "Orchestrator", "pass={} kind={} depth={} mask={:#x}",
