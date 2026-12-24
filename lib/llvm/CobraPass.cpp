@@ -6523,11 +6523,9 @@ namespace cobra {
         auto &speculation    = Speculation::Instance();
         const uint64_t run_id = speculation.Enabled() ? speculation.BeginRun() : 0;
         std::vector< std::string > keys;
-        const auto queue_key = [&](const MBACandidate &queued, bool speculate) {
+        const auto queue_key = [&](const MBACandidate &queued) {
             keys.push_back(CandidateKey(queued, options_));
-            if (speculate && speculation.Enabled() && queued.expr != nullptr
-                && !cache.Find(keys.back()).has_value())
-            {
+            if (speculation.Enabled() && queued.expr != nullptr && !cache.Find(keys.back()).has_value()) {
                 const uint32_t budget = Budget(queued, options_);
                 if (speculation.Submit(keys.back(), queued, options_, budget, run_id)) {
                     ++stats.background_submitted;
@@ -6535,7 +6533,7 @@ namespace cobra {
             }
         };
         for (const auto &detected : candidates) {
-            queue_key(detected, true);
+            queue_key(detected);
         }
 
         // Rejected candidates put their inner roots back on the queue, so an
@@ -6958,7 +6956,7 @@ namespace cobra {
                 stats.inner_nanoseconds += since(inner_begin);
                 for (auto &cut : slices) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSlice);
                         if (options_.retry_undecided_roots) {
@@ -6969,7 +6967,7 @@ namespace cobra {
                 }
                 for (auto &cut : groups) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSumGroup);
                         if (options_.retry_undecided_roots) {
@@ -6980,7 +6978,7 @@ namespace cobra {
                 }
                 for (auto &cut : boolean) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBooleanCut);
                         if (options_.retry_undecided_roots) {
@@ -6991,7 +6989,7 @@ namespace cobra {
                 }
                 for (auto &cut : boundary) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBoundaryCut);
                         if (options_.retry_undecided_roots) {
@@ -7002,7 +7000,7 @@ namespace cobra {
                 }
                 for (auto &cut : shared) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSharedCut);
                         if (options_.retry_undecided_roots) {
@@ -7013,7 +7011,7 @@ namespace cobra {
                 }
                 for (auto &cut : shifted) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBoundaryCut);
                         if (options_.retry_undecided_roots) {
@@ -7024,7 +7022,7 @@ namespace cobra {
                 }
                 for (auto &cut : readers) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kBoundaryCut);
                         if (options_.retry_undecided_roots) {
@@ -7035,7 +7033,7 @@ namespace cobra {
                 }
                 for (auto &cut : extension) {
                     if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut, false);
+                        queue_key(cut);
                         candidates.push_back(std::move(cut));
                         origins.push_back(CandidateOrigin::kSharedCut);
                         if (options_.retry_undecided_roots) {
@@ -7046,7 +7044,7 @@ namespace cobra {
                 }
                 for (auto &recut : recuts) {
                     if (attempted.insert({ recut.root, recut.node_limit }).second) {
-                        queue_key(recut, false);
+                        queue_key(recut);
                         candidates.push_back(std::move(recut));
                         origins.push_back(CandidateOrigin::kRecut);
                         if (options_.retry_undecided_roots) {
@@ -7057,7 +7055,7 @@ namespace cobra {
                 }
                 for (auto &inner : inners) {
                     if (attempted.insert({ inner.root, inner.node_limit }).second) {
-                        queue_key(inner, true);
+                        queue_key(inner);
                         candidates.push_back(std::move(inner));
                         origins.push_back(CandidateOrigin::kInnerRoot);
                         ++stats.requeued;
@@ -8152,7 +8150,7 @@ namespace cobra {
                         if (DetectDebug()) {
                             llvm::errs() << "cobra: queued again over a constant it reads" << *root << "\n";
                         }
-                        queue_key(*fresh, true);
+                        queue_key(*fresh);
                         candidates.push_back(std::move(*fresh));
                         origins.push_back(CandidateOrigin::kRecollected);
                         requeued_roots.insert(root);
