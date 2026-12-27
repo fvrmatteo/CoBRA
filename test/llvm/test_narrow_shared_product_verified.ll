@@ -8,9 +8,10 @@
 ; CHECK: %[[M:.*]] = mul i64 %x, 1431655765
 ; CHECK-NOT: mul i32
 ; CHECK-NOT: mul i64 %x, 2863311530
-; CHECK: %[[A:.*]] = and i64 %[[M]], 4294959104
-; CHECK: lshr i64 %[[A]], 13
+; CHECK-NOT: 4294959104
+; CHECK: lshr i64 {{.*}}, 13
 ; CHECK: and i64 {{.*}}, 524287
+; CHECK: xor i64
 ; CHECK: ret i64
 define i64 @narrow_product_unification(i64 %x) {
   %m64 = mul i64 %x, 1431655765

@@ -3,15 +3,16 @@
 
 declare i8 @llvm.ctpop.i8(i8)
 
-; Masked right-shift operand peeling and undemanded-bit pruning eliminate the
-; irrelevant sign-flag shift (`lshr 56` / `and 128`) and `ctpop` subtrees,
-; reducing the entire EFLAGS bit-6 extraction directly to `(%2 >> 6) & 1`.
+; Demanded-bit pruning eliminates the irrelevant sign-flag shift (`lshr 56` /
+; `and 128`) and `ctpop` subtrees and collapses the bit-6 extract from the
+; constant-arm `select` directly to `zext i1 %1 to i8`.
 ; CHECK-LABEL: @masked_shift_eflags_extract(
 ; CHECK-NOT: lshr i64 {{.*}}, 56
 ; CHECK-NOT: and i64 {{.*}}, 128
 ; CHECK-NOT: llvm.ctpop
-; CHECK: lshr i64 %2, 6
-; CHECK: and i64 {{.*}}, 1
+; CHECK-NOT: select i1
+; CHECK: %1 = icmp eq i32 %0, 4980804
+; CHECK: zext i1 %1 to i8
 ; CHECK: ret i8
 define i8 @masked_shift_eflags_extract(i32 %v) {
 entry:

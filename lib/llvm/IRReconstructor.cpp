@@ -158,6 +158,156 @@ namespace cobra {
             return Built(builder.CreateCast(opcode, value, type, name), reuse, memo);
         }
 
+        // Narrow comparison operands (`zext`/`sext` + in-range constants) before
+        // looking up or emitting an `icmp`.
+        void NarrowCompareOperands(
+            llvm::CmpInst::Predicate predicate, llvm::Value *&a, llvm::Value *&b
+        ) {
+            auto *za = llvm::dyn_cast< llvm::ZExtInst >(a);
+            auto *zb = llvm::dyn_cast< llvm::ZExtInst >(b);
+            auto *sa = llvm::dyn_cast< llvm::SExtInst >(a);
+            auto *sb = llvm::dyn_cast< llvm::SExtInst >(b);
+            const bool eq_or_ult = predicate == llvm::CmpInst::ICMP_EQ
+                || predicate == llvm::CmpInst::ICMP_NE
+                || predicate == llvm::CmpInst::ICMP_ULT
+                || predicate == llvm::CmpInst::ICMP_ULE
+                || predicate == llvm::CmpInst::ICMP_UGT
+                || predicate == llvm::CmpInst::ICMP_UGE;
+            const bool eq_or_slt = predicate == llvm::CmpInst::ICMP_EQ
+                || predicate == llvm::CmpInst::ICMP_NE
+                || predicate == llvm::CmpInst::ICMP_SLT
+                || predicate == llvm::CmpInst::ICMP_SLE
+                || predicate == llvm::CmpInst::ICMP_SGT
+                || predicate == llvm::CmpInst::ICMP_SGE;
+            if (eq_or_ult && za != nullptr && zb != nullptr
+                && za->getSrcTy() == zb->getSrcTy() && za->getSrcTy()->isIntegerTy())
+            {
+                a = za->getOperand(0);
+                b = zb->getOperand(0);
+                return;
+            }
+            if (eq_or_slt && sa != nullptr && sb != nullptr
+                && sa->getSrcTy() == sb->getSrcTy() && sa->getSrcTy()->isIntegerTy())
+            {
+                a = sa->getOperand(0);
+                b = sb->getOperand(0);
+                return;
+            }
+            auto narrow_with_const = [&](llvm::CastInst *ext, llvm::Value *other, bool is_zext,
+                                         llvm::Value *&out_ext, llvm::Value *&out_other) {
+                if (ext == nullptr || !ext->getSrcTy()->isIntegerTy()) {
+                    return false;
+                }
+                auto *ci = llvm::dyn_cast< llvm::ConstantInt >(other);
+                if (ci == nullptr) {
+                    return false;
+                }
+                const unsigned narrow_bw = ext->getSrcTy()->getIntegerBitWidth();
+                const bool fits = is_zext ? ci->getValue().isIntN(narrow_bw)
+                                          : ci->getValue().isSignedIntN(narrow_bw);
+                if (!fits) {
+                    return false;
+                }
+                out_ext   = ext->getOperand(0);
+                out_other = llvm::ConstantInt::get(ext->getSrcTy(), ci->getValue().trunc(narrow_bw));
+                return true;
+            };
+            if (eq_or_ult && narrow_with_const(za, b, true, a, b)) {
+                return;
+            }
+            if (eq_or_ult && narrow_with_const(zb, a, true, b, a)) {
+                return;
+            }
+            if (eq_or_slt && narrow_with_const(sa, b, false, a, b)) {
+                return;
+            }
+            if (eq_or_slt && narrow_with_const(sb, a, false, b, a)) {
+                return;
+            }
+        }
+
+        // Look up a dominating `ICmpInst` that computes `predicate(lhs, rhs)` either
+        // directly (`negated == false`) or logically inverted (`negated == true`),
+        // including off-by-one integer constant equivalences (`ult x, C` <->
+        // `!(ugt x, C-1)` / `ule x, C-1`, etc.).
+        std::pair< llvm::Value *, bool > FindExistingCompare(
+            llvm::CmpInst::Predicate predicate, llvm::Value *lhs, llvm::Value *rhs,
+            IrReuse *reuse, bool allow_negated
+        ) {
+            if (reuse == nullptr) {
+                return { nullptr, false };
+            }
+            const auto match_pred = [&](llvm::CmpInst::Predicate p, llvm::Value *a, llvm::Value *b)
+                -> llvm::Instruction * {
+                const auto swapped = llvm::CmpInst::getSwappedPredicate(p);
+                return FindReader(a, b, *reuse, [&](const llvm::Instruction &inst) {
+                    const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(&inst);
+                    if (cmp == nullptr) {
+                        return false;
+                    }
+                    return (cmp->getPredicate() == p && cmp->getOperand(0) == a && cmp->getOperand(1) == b)
+                        || (cmp->getPredicate() == swapped && cmp->getOperand(0) == b
+                            && cmp->getOperand(1) == a);
+                });
+            };
+            if (auto *found = match_pred(predicate, lhs, rhs)) {
+                return { Read(found, *reuse), false };
+            }
+            // Off-by-one constant equivalent (non-negated) and negated lookups.
+            const auto try_const_equiv = [&](llvm::CmpInst::Predicate p, llvm::Value *x,
+                                             const llvm::ConstantInt *ci, bool want_negated)
+                -> llvm::Instruction * {
+                const llvm::APInt &v = ci->getValue();
+                auto *ty             = ci->getType();
+                if (!want_negated) {
+                    if (p == llvm::CmpInst::ICMP_ULT && !v.isMinValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_ULE, x, llvm::ConstantInt::get(ty, v - 1));
+                    }
+                    if (p == llvm::CmpInst::ICMP_UGT && !v.isMaxValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_UGE, x, llvm::ConstantInt::get(ty, v + 1));
+                    }
+                    if (p == llvm::CmpInst::ICMP_SLT && !v.isMinSignedValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_SLE, x, llvm::ConstantInt::get(ty, v - 1));
+                    }
+                    if (p == llvm::CmpInst::ICMP_SGT && !v.isMaxSignedValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_SGE, x, llvm::ConstantInt::get(ty, v + 1));
+                    }
+                } else {
+                    if (p == llvm::CmpInst::ICMP_ULT && !v.isMinValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_UGT, x, llvm::ConstantInt::get(ty, v - 1));
+                    }
+                    if (p == llvm::CmpInst::ICMP_UGT && !v.isMaxValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_ULT, x, llvm::ConstantInt::get(ty, v + 1));
+                    }
+                    if (p == llvm::CmpInst::ICMP_SLT && !v.isMinSignedValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_SGT, x, llvm::ConstantInt::get(ty, v - 1));
+                    }
+                    if (p == llvm::CmpInst::ICMP_SGT && !v.isMaxSignedValue()) {
+                        return match_pred(llvm::CmpInst::ICMP_SLT, x, llvm::ConstantInt::get(ty, v + 1));
+                    }
+                }
+                return nullptr;
+            };
+            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(rhs)) {
+                if (auto *found = try_const_equiv(predicate, lhs, ci, false)) {
+                    return { Read(found, *reuse), false };
+                }
+            }
+            if (!allow_negated) {
+                return { nullptr, false };
+            }
+            const auto inv = llvm::CmpInst::getInversePredicate(predicate);
+            if (auto *found = match_pred(inv, lhs, rhs)) {
+                return { Read(found, *reuse), true };
+            }
+            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(rhs)) {
+                if (auto *found = try_const_equiv(predicate, lhs, ci, true)) {
+                    return { Read(found, *reuse), true };
+                }
+            }
+            return { nullptr, false };
+        }
+
         // Try to match or emit an `icmp` at a narrower width when both operands are
         // lossless extensions (or an extension and an in-range constant), so CoBRA
         // reuses dominating narrow comparisons like `icmp eq i16 %chunk, 0` instead of
@@ -170,86 +320,11 @@ namespace cobra {
             llvm::CmpInst::Predicate predicate, llvm::Value *lhs, llvm::Value *rhs,
             llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse, SubtreeMemo *memo
         ) {
-            const auto try_narrow = [&](llvm::Value *&a, llvm::Value *&b) {
-                auto *za = llvm::dyn_cast< llvm::ZExtInst >(a);
-                auto *zb = llvm::dyn_cast< llvm::ZExtInst >(b);
-                auto *sa = llvm::dyn_cast< llvm::SExtInst >(a);
-                auto *sb = llvm::dyn_cast< llvm::SExtInst >(b);
-                const bool eq_or_ult = predicate == llvm::CmpInst::ICMP_EQ
-                    || predicate == llvm::CmpInst::ICMP_NE
-                    || predicate == llvm::CmpInst::ICMP_ULT
-                    || predicate == llvm::CmpInst::ICMP_ULE
-                    || predicate == llvm::CmpInst::ICMP_UGT
-                    || predicate == llvm::CmpInst::ICMP_UGE;
-                const bool eq_or_slt = predicate == llvm::CmpInst::ICMP_EQ
-                    || predicate == llvm::CmpInst::ICMP_NE
-                    || predicate == llvm::CmpInst::ICMP_SLT
-                    || predicate == llvm::CmpInst::ICMP_SLE
-                    || predicate == llvm::CmpInst::ICMP_SGT
-                    || predicate == llvm::CmpInst::ICMP_SGE;
-                if (eq_or_ult && za != nullptr && zb != nullptr
-                    && za->getSrcTy() == zb->getSrcTy() && za->getSrcTy()->isIntegerTy())
-                {
-                    a = za->getOperand(0);
-                    b = zb->getOperand(0);
-                    return;
-                }
-                if (eq_or_slt && sa != nullptr && sb != nullptr
-                    && sa->getSrcTy() == sb->getSrcTy() && sa->getSrcTy()->isIntegerTy())
-                {
-                    a = sa->getOperand(0);
-                    b = sb->getOperand(0);
-                    return;
-                }
-                auto narrow_with_const = [&](llvm::CastInst *ext, llvm::Value *other, bool is_zext,
-                                             llvm::Value *&out_ext, llvm::Value *&out_other) {
-                    if (ext == nullptr || !ext->getSrcTy()->isIntegerTy()) {
-                        return false;
-                    }
-                    auto *ci = llvm::dyn_cast< llvm::ConstantInt >(other);
-                    if (ci == nullptr) {
-                        return false;
-                    }
-                    const unsigned narrow_bw = ext->getSrcTy()->getIntegerBitWidth();
-                    const bool fits = is_zext ? ci->getValue().isIntN(narrow_bw)
-                                              : ci->getValue().isSignedIntN(narrow_bw);
-                    if (!fits) {
-                        return false;
-                    }
-                    out_ext   = ext->getOperand(0);
-                    out_other = llvm::ConstantInt::get(ext->getSrcTy(), ci->getValue().trunc(narrow_bw));
-                    return true;
-                };
-                if (eq_or_ult && narrow_with_const(za, b, true, a, b)) {
-                    return;
-                }
-                if (eq_or_ult && narrow_with_const(zb, a, true, b, a)) {
-                    return;
-                }
-                if (eq_or_slt && narrow_with_const(sa, b, false, a, b)) {
-                    return;
-                }
-                if (eq_or_slt && narrow_with_const(sb, a, false, b, a)) {
-                    return;
-                }
-            };
-            try_narrow(lhs, rhs);
-
-            if (reuse != nullptr) {
-                const auto swapped = llvm::CmpInst::getSwappedPredicate(predicate);
-                auto *found = FindReader(lhs, rhs, *reuse, [&](const llvm::Instruction &inst) {
-                    const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(&inst);
-                    if (cmp == nullptr) {
-                        return false;
-                    }
-                    return (cmp->getPredicate() == predicate && cmp->getOperand(0) == lhs
-                            && cmp->getOperand(1) == rhs)
-                        || (cmp->getPredicate() == swapped && cmp->getOperand(0) == rhs
-                            && cmp->getOperand(1) == lhs);
-                });
-                if (found != nullptr) {
-                    return Read(found, *reuse);
-                }
+            NarrowCompareOperands(predicate, lhs, rhs);
+            if (auto [found, neg] = FindExistingCompare(predicate, lhs, rhs, reuse, false);
+                found != nullptr && !neg)
+            {
+                return found;
             }
             return Built(builder.CreateICmp(predicate, lhs, rhs, name), reuse, memo);
         }
@@ -340,11 +415,23 @@ namespace cobra {
         // nothing. A node whose operands are constants or two-valued on the same
         // bit of the same source is two-valued on it too, the operator applied
         // to each side. Below those, a bit is read where it is the whole of what
-        // varies: `x & 2^i`, `x | ~2^i`, the top bit `x >> (w - 1)`, and a
-        // comparison, which is its own 0 or 1.
-        std::optional< TwoValued > ReadTwoValued(const Expr &expr, uint32_t bitwidth) {
+        // varies: an `i1` leaf, `x & 2^i`, `x | ~2^i`, `(x >> s) & 2^i`, the top
+        // bit `x >> (w - 1)`, and a comparison, which is its own 0 or 1.
+        std::optional< TwoValued > ReadTwoValued(
+            const Expr &expr, uint32_t bitwidth, const MBACandidate &candidate,
+            const std::vector< uint32_t > &var_map
+        ) {
             const uint64_t mask = Bitmask(bitwidth);
-            if (expr.kind == Expr::Kind::kConstant || expr.kind == Expr::Kind::kVariable) {
+            if (expr.kind == Expr::Kind::kConstant) {
+                return std::nullopt;
+            }
+            if (expr.kind == Expr::Kind::kVariable) {
+                const uint32_t li = var_map.empty() ? expr.var_index : var_map[expr.var_index];
+                if (li < candidate.leaf_values.size()
+                    && candidate.leaf_values[li]->getType()->isIntegerTy(1))
+                {
+                    return TwoValued{ &expr, 0, 0, 1 };
+                }
                 return std::nullopt;
             }
             // From the operands.
@@ -356,7 +443,7 @@ namespace cobra {
                     sides.emplace_back(child->constant_val & mask, child->constant_val & mask);
                     continue;
                 }
-                auto read = ReadTwoValued(*child, bitwidth);
+                auto read = ReadTwoValued(*child, bitwidth, candidate, var_map);
                 if (!read
                     || (shared
                         && (shared->bit != read->bit || !ExprStructurallyEqual(*shared->source, *read->source))))
@@ -397,10 +484,17 @@ namespace cobra {
                     if (kept == 0 || (kept & (kept - 1)) != 0) {
                         continue;
                     }
-                    const auto bit = static_cast< uint32_t >(std::countr_zero(kept));
+                    uint32_t bit        = static_cast< uint32_t >(std::countr_zero(kept));
+                    const Expr *source  = expr.children[1 - side].get();
+                    if (source->kind == Expr::Kind::kShr && source->children.size() == 1
+                        && source->constant_val < bitwidth && bit + source->constant_val < bitwidth)
+                    {
+                        bit += static_cast< uint32_t >(source->constant_val);
+                        source = source->children[0].get();
+                    }
                     return expr.kind == Expr::Kind::kAnd
-                        ? TwoValued{ expr.children[1 - side].get(), bit, 0, kept }
-                        : TwoValued{ expr.children[1 - side].get(), bit, c, mask };
+                        ? TwoValued{ source, bit, 0, kept }
+                        : TwoValued{ source, bit, c, mask };
                 }
             }
             return std::nullopt;
@@ -544,9 +638,11 @@ namespace cobra {
         const auto build = [&](const Expr &node) {
             return Reconstruct(node, candidate, builder, var_map, leaves, reuse, condition_forms, two_valued, width, memo);
         };
-        // A comparison as the `i1` it is, its predicate inverted when `^ 1`
-        // flips it; null for anything else.
-        const auto condition = [&](const Expr &node) -> llvm::Value * {
+        // A comparison as the `i1` it is, returning `{value, flipped}` so a caller
+        // emitting a `select` can reuse an existing dominating negated `icmp` by
+        // swapping its arms at zero extra instruction cost.
+        const auto condition_with_flip =
+            [&](const Expr &node, bool allow_negated_reuse) -> std::pair< llvm::Value *, bool > {
             const Expr *cmp = &node;
             bool inverted   = false;
             if (node.kind == Expr::Kind::kXor && node.children.size() == 2) {
@@ -561,7 +657,7 @@ namespace cobra {
                 }
             }
             if (!IsComparison(cmp->kind)) {
-                return nullptr;
+                return { nullptr, false };
             }
             auto predicate = cmp->kind == Expr::Kind::kCmpEq ? llvm::CmpInst::ICMP_EQ
                 : cmp->kind == Expr::Kind::kCmpUlt           ? llvm::CmpInst::ICMP_ULT
@@ -571,14 +667,23 @@ namespace cobra {
             }
             auto *lhs = build(*cmp->children[0]);
             auto *rhs = build(*cmp->children[1]);
-            return EmitCompare(predicate, lhs, rhs, builder, "cobra.cond", reuse, memo);
+            if (allow_negated_reuse && reuse != nullptr) {
+                llvm::Value *nl = lhs;
+                llvm::Value *nr = rhs;
+                NarrowCompareOperands(predicate, nl, nr);
+                if (auto [found, neg] = FindExistingCompare(predicate, nl, nr, reuse, true);
+                    found != nullptr)
+                {
+                    return { found, neg };
+                }
+            }
+            return { EmitCompare(predicate, lhs, rhs, builder, "cobra.cond", reuse, memo), false };
         };
-
         // A sub-expression that is one of two values picked by one bit
         // (`two_valued_selects`), as the `select` of the two on that bit, where
         // that costs no more than the operators between the bit and the value.
         if (two_valued) {
-            if (const auto read = ReadTwoValued(expr, int_ty->getBitWidth())) {
+            if (const auto read = ReadTwoValued(expr, int_ty->getBitWidth(), candidate, var_map)) {
                 const uint32_t width = int_ty->getBitWidth();
                 const bool compares  = IsComparison(read->source->kind);
                 uint32_t i1_leaf_idx = UINT32_MAX;
@@ -608,26 +713,80 @@ namespace cobra {
                 // `{0, 1}` and `{0, -1}` (which lower to a single `zext`/`sext`)
                 // beat a `select`.
                 const uint64_t apart = read->low ^ read->high;
+                const bool is_direct_ext =
+                    read->low == 0 && (read->high == 1 || read->high == Bitmask(width));
                 const bool is_ext_pair =
-                    (read->low == 0 && (read->high == 1 || read->high == Bitmask(width)))
+                    is_direct_ext
                     || (read->high == 0 && (read->low == 1 || read->low == Bitmask(width)));
-                const bool readable = (compares || is_i1_leaf)
-                    ? is_ext_pair
-                    : (std::popcount(apart) < 2
-                       || ((read->low == 0 || read->high == 0) && apart == Bitmask(width)));
+                // For an `icmp`, inverting its predicate still yields a single `zext`/`sext`.
+                // For an opaque `i1` leaf, only `{low=0, high=1/-1}` lowers to a single
+                // `zext`/`sext`; `{low=1/-1, high=0}` needs `select` to avoid `zext ^ 1`.
+                const bool readable = compares ? is_ext_pair
+                    : is_i1_leaf               ? is_direct_ext
+                                               : (std::popcount(apart) < 2
+                                                  || ((read->low == 0 || read->high == 0)
+                                                      && apart == Bitmask(width)));
+                // Even for `{0, 1}` / `{0, -1}` on a middle bit (e.g. `-((x >> 30) & 1)`),
+                // if the function already holds a dominating `(x & (1 << bit)) ==/!= 0`
+                // comparison, reusing that `icmp` emits a single `select`/`zext`/`sext`
+                // (1 instruction instead of shift + mask + neg).
+                if (readable && !compares && !is_i1_leaf && reuse != nullptr && read->bit != 0
+                    && read->bit + 1 < width && is_ext_pair)
+                {
+                    auto *source = build(*read->source);
+                    auto *mask_c = llvm::ConstantInt::get(int_ty, uint64_t{ 1 } << read->bit);
+                    auto *existing_mask = FindReader(source, mask_c, *reuse, [&](const llvm::Instruction &inst) {
+                        return inst.getOpcode() == llvm::Instruction::And
+                            && ((inst.getOperand(0) == source && inst.getOperand(1) == mask_c)
+                                || (inst.getOperand(1) == source && inst.getOperand(0) == mask_c));
+                    });
+                    if (existing_mask != nullptr) {
+                        auto *zero_c = llvm::ConstantInt::get(int_ty, 0);
+                        if (auto [cmp_val, neg] =
+                                FindExistingCompare(llvm::CmpInst::ICMP_NE, existing_mask, zero_c, reuse, true);
+                            cmp_val != nullptr)
+                        {
+                            const uint64_t t_val = neg ? read->low : read->high;
+                            const uint64_t f_val = neg ? read->high : read->low;
+                            if (f_val == 0 && t_val == 1) {
+                                return EmitCast(
+                                    llvm::Instruction::ZExt, cmp_val, int_ty, builder, "cobra.pick", reuse, memo
+                                );
+                            }
+                            if (f_val == 0 && t_val == Bitmask(width)) {
+                                return EmitCast(
+                                    llvm::Instruction::SExt, cmp_val, int_ty, builder, "cobra.pick", reuse, memo
+                                );
+                            }
+                            return EmitSelect(
+                                cmp_val, llvm::ConstantInt::get(int_ty, t_val),
+                                llvm::ConstantInt::get(int_ty, f_val), builder, "cobra.pick", reuse, memo
+                            );
+                        }
+                    }
+                }
                 if (!readable && spelled <= written) {
                     llvm::Value *bit = nullptr;
+                    bool flipped     = false;
                     if (is_i1_leaf) {
                         bit = leaf_value(i1_leaf_idx);
                     } else if (compares) {
-                        bit = condition(*read->source);
+                        std::tie(bit, flipped) = condition_with_flip(*read->source, true);
                     } else {
                         auto *source = build(*read->source);
                         if (read->bit + 1 == width) {
-                            bit = EmitCompare(
-                                llvm::CmpInst::ICMP_SLT, source, llvm::ConstantInt::get(int_ty, 0), builder,
-                                "cobra.bit", reuse, memo
-                            );
+                            auto *zero_c = llvm::ConstantInt::get(int_ty, 0);
+                            if (auto [found, neg] =
+                                    FindExistingCompare(llvm::CmpInst::ICMP_SLT, source, zero_c, reuse, true);
+                                found != nullptr)
+                            {
+                                bit     = found;
+                                flipped = neg;
+                            } else {
+                                bit = EmitCompare(
+                                    llvm::CmpInst::ICMP_SLT, source, zero_c, builder, "cobra.bit", reuse, memo
+                                );
+                            }
                         } else if (read->bit == 0) {
                             bit = EmitCast(
                                 llvm::Instruction::Trunc, source, builder.getInt1Ty(), builder, "cobra.bit", reuse, memo
@@ -637,16 +796,26 @@ namespace cobra {
                                 llvm::Instruction::And, source,
                                 llvm::ConstantInt::get(int_ty, uint64_t{ 1 } << read->bit), builder, "cobra.bit", reuse, memo
                             );
-                            bit = EmitCompare(
-                                llvm::CmpInst::ICMP_NE, masked, llvm::ConstantInt::get(int_ty, 0), builder,
-                                "cobra.bit", reuse, memo
-                            );
+                            auto *zero_c = llvm::ConstantInt::get(int_ty, 0);
+                            if (auto [found, neg] =
+                                    FindExistingCompare(llvm::CmpInst::ICMP_NE, masked, zero_c, reuse, true);
+                                found != nullptr)
+                            {
+                                bit     = found;
+                                flipped = neg;
+                            } else {
+                                bit = EmitCompare(
+                                    llvm::CmpInst::ICMP_NE, masked, zero_c, builder, "cobra.bit", reuse, memo
+                                );
+                            }
                         }
                     }
                     if (bit != nullptr) {
+                        const uint64_t t_val = flipped ? read->low : read->high;
+                        const uint64_t f_val = flipped ? read->high : read->low;
                         return EmitSelect(
-                            bit, llvm::ConstantInt::get(int_ty, read->high), llvm::ConstantInt::get(int_ty, read->low),
-                            builder, "cobra.pick", reuse, memo
+                            bit, llvm::ConstantInt::get(int_ty, t_val),
+                            llvm::ConstantInt::get(int_ty, f_val), builder, "cobra.pick", reuse, memo
                         );
                     }
                 }
@@ -777,6 +946,32 @@ namespace cobra {
                 }
                 auto *lhs = child(0);
                 auto *rhs = child(1);
+                // Drop redundant constant masks already implied by the built value's
+                // known zero bits (e.g. `(zext i32 %x to i64) & 3` when `%x` is
+                // already known `< 4`). Frozen leaves materialize as `freeze`, whose
+                // `computeKnownBits` conservatively leaves frozen bits unknown.
+                if (expr.kind == Expr::Kind::kAnd && int_ty->getBitWidth() <= 64) {
+                    const uint64_t wmask = Bitmask(int_ty->getBitWidth());
+                    const auto redundant_and = [&](llvm::Value *val, llvm::Value *cst) -> bool {
+                        const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(cst);
+                        if (ci == nullptr || !val->getType()->isIntegerTy()
+                            || val->getType()->getIntegerBitWidth() > 64)
+                        {
+                            return false;
+                        }
+                        const llvm::KnownBits known = llvm::computeKnownBits(
+                            val, builder.GetInsertBlock()->getModule()->getDataLayout()
+                        );
+                        const uint64_t z = known.Zero.getZExtValue() & wmask;
+                        return ((~z & wmask) & ~ci->getZExtValue()) == 0;
+                    };
+                    if (redundant_and(lhs, rhs)) {
+                        return lhs;
+                    }
+                    if (redundant_and(rhs, lhs)) {
+                        return rhs;
+                    }
+                }
                 return expr.kind == Expr::Kind::kAnd
                     ? EmitBinary(llvm::Instruction::And, lhs, rhs, builder, "cobra.and", reuse, memo)
                     : EmitBinary(llvm::Instruction::Or, lhs, rhs, builder, "cobra.or", reuse, memo);
@@ -801,18 +996,29 @@ namespace cobra {
                                 if (!ExprStructurallyEqual(*diff.children[1 - dside], other)) {
                                     continue;
                                 }
-                                auto *cond = condition(*neg.children[0]);
+                                auto [cond, flipped] = condition_with_flip(*neg.children[0], true);
                                 if (cond == nullptr) {
                                     continue;
                                 }
                                 auto *then_value = build(*diff.children[dside]);
                                 auto *else_value = build(other);
+                                if (flipped) {
+                                    std::swap(then_value, else_value);
+                                }
                                 return EmitSelect(cond, then_value, else_value, builder, "cobra.select", reuse, memo);
                             }
                         }
                     }
-                    if (auto *flipped = condition(expr); flipped != nullptr) {
-                        return EmitCast(llvm::Instruction::ZExt, flipped, int_ty, builder, "cobra.condext", reuse, memo);
+                    if (auto [flipped_cmp, neg] = condition_with_flip(expr, two_valued);
+                        flipped_cmp != nullptr)
+                    {
+                        if (neg) {
+                            return EmitSelect(
+                                flipped_cmp, llvm::ConstantInt::get(int_ty, 0),
+                                llvm::ConstantInt::get(int_ty, 1), builder, "cobra.condsel", reuse, memo
+                            );
+                        }
+                        return EmitCast(llvm::Instruction::ZExt, flipped_cmp, int_ty, builder, "cobra.condext", reuse, memo);
                     }
                 }
                 auto *lhs = child(0);
@@ -826,14 +1032,29 @@ namespace cobra {
             case Expr::Kind::kCmpSlt: {
                 auto *lhs = child(0);
                 auto *rhs = child(1);
-                llvm::Value *cmp = nullptr;
-                if (expr.kind == Expr::Kind::kCmpEq) {
-                    cmp = EmitCompare(llvm::CmpInst::ICMP_EQ, lhs, rhs, builder, "cobra.cmpeq", reuse, memo);
-                } else if (expr.kind == Expr::Kind::kCmpUlt) {
-                    cmp = EmitCompare(llvm::CmpInst::ICMP_ULT, lhs, rhs, builder, "cobra.cmpult", reuse, memo);
-                } else {
-                    cmp = EmitCompare(llvm::CmpInst::ICMP_SLT, lhs, rhs, builder, "cobra.cmpslt", reuse, memo);
+                const auto predicate = expr.kind == Expr::Kind::kCmpEq ? llvm::CmpInst::ICMP_EQ
+                    : expr.kind == Expr::Kind::kCmpUlt                 ? llvm::CmpInst::ICMP_ULT
+                                                                       : llvm::CmpInst::ICMP_SLT;
+                if (two_valued && reuse != nullptr) {
+                    llvm::Value *nl = lhs;
+                    llvm::Value *nr = rhs;
+                    NarrowCompareOperands(predicate, nl, nr);
+                    if (auto [found, neg] = FindExistingCompare(predicate, nl, nr, reuse, true);
+                        found != nullptr)
+                    {
+                        if (neg) {
+                            return EmitSelect(
+                                found, llvm::ConstantInt::get(int_ty, 0),
+                                llvm::ConstantInt::get(int_ty, 1), builder, "cobra.cmpsel", reuse, memo
+                            );
+                        }
+                        return EmitCast(llvm::Instruction::ZExt, found, int_ty, builder, "cobra.cmpext", reuse, memo);
+                    }
                 }
+                const char *cname = expr.kind == Expr::Kind::kCmpEq ? "cobra.cmpeq"
+                    : expr.kind == Expr::Kind::kCmpUlt              ? "cobra.cmpult"
+                                                                    : "cobra.cmpslt";
+                llvm::Value *cmp = EmitCompare(predicate, lhs, rhs, builder, cname, reuse, memo);
                 return EmitCast(llvm::Instruction::ZExt, cmp, int_ty, builder, "cobra.cmpext", reuse, memo);
             }
             case Expr::Kind::kNot: {
@@ -851,7 +1072,14 @@ namespace cobra {
                         auto *amount = llvm::ConstantInt::get(int_ty, negated.constant_val);
                         return EmitBinary(llvm::Instruction::AShr, value, amount, builder, "cobra.sign", reuse, memo);
                     }
-                    if (auto *cmp = condition(negated); cmp != nullptr) {
+                    if (auto [cmp, neg] = condition_with_flip(negated, two_valued); cmp != nullptr) {
+                        if (neg) {
+                            return EmitSelect(
+                                cmp, llvm::ConstantInt::get(int_ty, 0),
+                                llvm::ConstantInt::getAllOnesValue(int_ty), builder, "cobra.condsel",
+                                reuse, memo
+                            );
+                        }
                         return EmitCast(llvm::Instruction::SExt, cmp, int_ty, builder, "cobra.condsext", reuse, memo);
                     }
                 }

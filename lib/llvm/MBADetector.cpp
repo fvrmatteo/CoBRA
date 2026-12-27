@@ -1411,14 +1411,13 @@ namespace cobra {
                 if (IsBitTestSelectCondition(cond, bw, narrow_comparisons)) {
                     return true;
                 }
-                // Constant-arm selects over external or shared `i1` leaves are
+                // Constant-arm selects over external or narrow `i1` leaves are
                 // poison-free, bounded, and masked to `{0, 1}` by both `TreeEvalPlan`
                 // and `BuildExprFromIRImpl`. Dynamic-arm selects stay out so we never
                 // pull arbitrary branch arms (and freeze requirements) into the MBA tree.
                 return cond->getType()->isIntegerTy(1)
                     && llvm::isa< llvm::ConstantInt >(inst->getOperand(1))
-                    && llvm::isa< llvm::ConstantInt >(inst->getOperand(2))
-                    && (!llvm::isa< llvm::ICmpInst >(cond) || !cond->hasOneUse());
+                    && llvm::isa< llvm::ConstantInt >(inst->getOperand(2));
             }
 
             // Everything else is held at its own width inside a tree evaluated
@@ -1581,7 +1580,8 @@ namespace cobra {
             bool cut_arith_under_bitwise = false, uint32_t max_tree_nodes = 0,
             const llvm::DenseSet< const llvm::Value * > *opaque = nullptr,
             const llvm::DenseMap< llvm::Value *, llvm::Value * > *reads_as = nullptr,
-            NarrowReading narrow_comparisons = NarrowReading::kNone
+            NarrowReading narrow_comparisons = NarrowReading::kNone,
+            uint64_t root_demanded = UINT64_MAX
         ) {
             // A re-cut's budget and the cap on any collection are both
             // budgets on the same walk; the tighter one applies.
@@ -1589,18 +1589,191 @@ namespace cobra {
                 : max_tree_nodes == 0                ? max_nodes
                                                      : std::min(max_nodes, max_tree_nodes);
 
-            llvm::DenseSet< llvm::Value * > visited;
+            const uint64_t full = Bitmask(bw);
+            const auto value_mask = [&](const llvm::Value *v) -> uint64_t {
+                if (v == nullptr || !v->getType()->isIntegerTy()) {
+                    return full;
+                }
+                const uint32_t iw = v->getType()->getIntegerBitWidth();
+                return iw < bw ? Bitmask(iw) : full;
+            };
+            const uint64_t start_dem =
+                (root_demanded & value_mask(root)) == 0 ? value_mask(root) : (root_demanded & value_mask(root));
+
+            // Exact constant value of `inst` on demanded bits `dem`, when none of
+            // its non-constant operands can affect any bit in `dem`.
+            const auto constant_on_demand =
+                [&](const llvm::Instruction *inst, uint64_t dem) -> std::optional< uint64_t > {
+                if (!inst->getType()->isIntegerTy() || inst->getType()->getIntegerBitWidth() > 64) {
+                    return std::nullopt;
+                }
+                const uint32_t iw   = inst->getType()->getIntegerBitWidth();
+                const uint64_t vmask = value_mask(inst);
+                dem &= vmask;
+                if (dem == 0) {
+                    return uint64_t{ 0 };
+                }
+                const uint32_t low_w = static_cast< uint32_t >(64 - std::countl_zero(dem));
+                switch (inst->getOpcode()) {
+                    case llvm::Instruction::And:
+                        for (unsigned s = 0; s < 2; ++s) {
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(s))) {
+                                if ((dem & LowWord(ci)) == 0) {
+                                    return uint64_t{ 0 };
+                                }
+                            }
+                        }
+                        return std::nullopt;
+                    case llvm::Instruction::Or:
+                        for (unsigned s = 0; s < 2; ++s) {
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(s))) {
+                                const uint64_t cv = LowWord(ci) & vmask;
+                                if ((dem & ~cv) == 0) {
+                                    return cv & dem;
+                                }
+                            }
+                        }
+                        return std::nullopt;
+                    case llvm::Instruction::Shl:
+                        if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                            const uint64_t sh = ci->getValue().getLimitedValue(64);
+                            if (sh >= bw || sh >= iw || ((dem >> sh) & vmask) == 0) {
+                                return uint64_t{ 0 };
+                            }
+                        }
+                        return std::nullopt;
+                    case llvm::Instruction::LShr:
+                        if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                            const uint64_t sh = ci->getValue().getLimitedValue(64);
+                            if (sh >= bw || (iw <= bw && sh >= iw) || ((dem << sh) & vmask) == 0) {
+                                return uint64_t{ 0 };
+                            }
+                        }
+                        return std::nullopt;
+                    case llvm::Instruction::ZExt: {
+                        const auto *src_ty = llvm::dyn_cast< llvm::IntegerType >(inst->getOperand(0)->getType());
+                        if (src_ty != nullptr) {
+                            const uint64_t sm = Bitmask(std::min< uint32_t >(src_ty->getBitWidth(), bw));
+                            if ((dem & sm) == 0) {
+                                return uint64_t{ 0 };
+                            }
+                        }
+                        return std::nullopt;
+                    }
+                    case llvm::Instruction::Mul:
+                        for (unsigned s = 0; s < 2; ++s) {
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(s))) {
+                                const uint64_t cv = LowWord(ci) & vmask;
+                                if (cv == 0) {
+                                    return uint64_t{ 0 };
+                                }
+                                const uint32_t tz = static_cast< uint32_t >(std::countr_zero(cv));
+                                if (tz >= low_w || (std::has_single_bit(cv) && ((dem >> tz) & vmask) == 0)) {
+                                    return uint64_t{ 0 };
+                                }
+                            }
+                        }
+                        return std::nullopt;
+                    case llvm::Instruction::Select:
+                        if (const auto *ct = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1));
+                            ct != nullptr)
+                        {
+                            if (const auto *ce = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(2));
+                                ce != nullptr)
+                            {
+                                const uint64_t tv = LowWord(ct) & vmask;
+                                const uint64_t ev = LowWord(ce) & vmask;
+                                if (((tv ^ ev) & dem) == 0) {
+                                    return tv & dem;
+                                }
+                            }
+                        }
+                        return std::nullopt;
+                    default:
+                        break;
+                }
+                if (const auto *fsh = FunnelShiftOf(inst)) {
+                    const auto [amount, width] = FunnelShiftAmount(*fsh);
+                    const bool kLeft           = fsh->getIntrinsicID() == llvm::Intrinsic::fshl;
+                    const uint64_t wmask       = Bitmask(static_cast< uint32_t >(width));
+                    const llvm::Value *a       = fsh->getArgOperand(0);
+                    const llvm::Value *b       = fsh->getArgOperand(1);
+                    if (amount == 0) {
+                        if (kLeft) {
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(a)) {
+                                return LowWord(ci) & dem;
+                            }
+                        } else {
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(b)) {
+                                return LowWord(ci) & dem;
+                            }
+                        }
+                        return std::nullopt;
+                    }
+                    const uint64_t left  = kLeft ? amount : width - amount;
+                    const uint64_t right = width - left;
+                    const uint64_t dem_a = left < 64 ? ((dem >> left) & wmask) : 0;
+                    const uint64_t dem_b = right < 64 ? ((dem << right) & wmask) : 0;
+                    if (dem_a == 0 && dem_b == 0) {
+                        return uint64_t{ 0 };
+                    }
+                    if (dem_a == 0) {
+                        if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(b)) {
+                            return ((LowWord(ci) & wmask) >> right) & dem;
+                        }
+                    }
+                    if (dem_b == 0) {
+                        if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(a)) {
+                            return (((LowWord(ci) & wmask) << left) & wmask) & dem;
+                        }
+                    }
+                }
+                return std::nullopt;
+            };
+
+            llvm::DenseMap< llvm::Value *, uint64_t > demanded_of;
+            llvm::DenseMap< llvm::Value *, uint64_t > processed_dem;
+            llvm::DenseSet< llvm::Value * > decided;
+            llvm::DenseSet< llvm::Value * > in_tree_set;
+            llvm::DenseSet< llvm::Value * > in_leaf_set;
             // Each entry says whether the value was reached through a bitwise
             // reader, which is what decides the boundary cut.
             std::queue< std::pair< llvm::Value *, bool > > work;
+            const auto enqueue = [&](llvm::Value *op, bool op_from_bitwise, uint64_t op_dem) {
+                if (op == nullptr || llvm::isa< llvm::ConstantInt >(op)) {
+                    return;
+                }
+                const uint64_t vm = value_mask(op);
+                op_dem &= vm;
+                // Keep dead PHINodes conservative so we never inject a PHINode key
+                // into `phi_redirects` (reserved for transparent PHIs).
+                if (op_dem == 0 && llvm::isa< llvm::PHINode >(op)) {
+                    op_dem = vm;
+                }
+                if (op_dem == 0) {
+                    return;
+                }
+                uint64_t &cur = demanded_of[op];
+                const uint64_t merged = cur | op_dem;
+                if (merged == cur && decided.contains(op)) {
+                    return;
+                }
+                cur = merged;
+                work.push({ op, op_from_bitwise });
+            };
+
+            demanded_of[root] = start_dem;
             work.push({ root, false });
 
             while (!work.empty()) {
                 auto [v, from_bitwise] = work.front();
                 work.pop();
-                if (!visited.insert(v).second) {
+                const uint64_t dem = demanded_of.lookup(v);
+                if (decided.contains(v) && processed_dem.lookup(v) == dem) {
                     continue;
                 }
+                const bool first_visit = decided.insert(v).second;
+                processed_dem[v]       = dem;
 
                 auto *inst = llvm::dyn_cast< llvm::Instruction >(v);
 
@@ -1609,46 +1782,65 @@ namespace cobra {
                 if (reads_as != nullptr && v != root) {
                     if (auto it = reads_as->find(v); it != reads_as->end()) {
                         phi_redirects[v] = it->second;
-                        work.push({ it->second, from_bitwise });
+                        enqueue(it->second, from_bitwise, dem);
                         continue;
                     }
                 }
 
-                // Out of budget: the node is whatever it computes, not how it
-                // computes it. Constants stay constants — turning one into a
-                // variable would only widen the signature with a column that
-                // never varies.
-                if (budget != 0 && tree_insts.size() >= budget
-                    && !llvm::isa< llvm::Constant >(v))
-                {
-                    if (std::find(leaves.begin(), leaves.end(), v) == leaves.end()) {
-                        leaves.push_back(v);
+                // Already classified as a leaf on an earlier arrival: leaves have
+                // no children to propagate demanded bits into.
+                if (!first_visit && in_leaf_set.contains(v)) {
+                    continue;
+                }
+
+                // Already classified as a transparent phi: re-propagate any newly
+                // demanded bits to its redirected arm.
+                if (!first_visit && llvm::isa< llvm::PHINode >(v)) {
+                    if (auto it = phi_redirects.find(v); it != phi_redirects.end()) {
+                        enqueue(it->second, from_bitwise, dem);
                     }
                     continue;
                 }
 
-                if (v != root
-                    && ((opaque != nullptr && opaque->contains(v))
-                        || (held_product_kind != 0 && inst != nullptr && inst->hasMetadataOtherThanDebugLoc()
-                            && inst->getMetadata(held_product_kind) != nullptr)))
-                {
-                    if (std::find(leaves.begin(), leaves.end(), v) == leaves.end()) {
-                        leaves.push_back(v);
+                if (first_visit) {
+                    // Out of budget: the node is whatever it computes, not how it
+                    // computes it. Constants stay constants — turning one into a
+                    // variable would only widen the signature with a column that
+                    // never varies.
+                    if (budget != 0 && tree_insts.size() >= budget
+                        && !llvm::isa< llvm::Constant >(v))
+                    {
+                        if (in_leaf_set.insert(v).second) {
+                            leaves.push_back(v);
+                        }
+                        continue;
                     }
-                    continue;
+
+                    if (v != root
+                        && ((opaque != nullptr && opaque->contains(v))
+                            || (held_product_kind != 0 && inst != nullptr && inst->hasMetadataOtherThanDebugLoc()
+                                && inst->getMetadata(held_product_kind) != nullptr)))
+                    {
+                        if (in_leaf_set.insert(v).second) {
+                            leaves.push_back(v);
+                        }
+                        continue;
+                    }
                 }
 
                 if ((inst != nullptr) && IsMbaInstruction(inst)
                     && FitsTreeWidth(inst, bw, narrow_comparisons)) {
-                    // A saturating operation carries between bits like the
-                    // addition it is.
-                    if (cut_arith_under_bitwise && from_bitwise
-                        && (IsArithmeticOpcode(inst->getOpcode()) || SaturatingOf(inst) != nullptr))
-                    {
-                        if (std::find(leaves.begin(), leaves.end(), v) == leaves.end()) {
-                            leaves.push_back(v);
+                    if (first_visit) {
+                        // A saturating operation carries between bits like the
+                        // addition it is.
+                        if (cut_arith_under_bitwise && from_bitwise
+                            && (IsArithmeticOpcode(inst->getOpcode()) || SaturatingOf(inst) != nullptr))
+                        {
+                            if (in_leaf_set.insert(v).second) {
+                                leaves.push_back(v);
+                            }
+                            continue;
                         }
-                        continue;
                     }
 
                     // A chain of `ptradd`s is taken whole or not at all: the
@@ -1656,39 +1848,72 @@ namespace cobra {
                     // left outside the tree would stand for the pointer it
                     // computes and the two readings would disagree.
                     if (const auto *root_gep = ByteGepOf(inst)) {
-                        const auto *int_base    = ByteGepIntBase(root_gep);
-                        const llvm::Value *step = inst;
-                        while (const auto *ptradd = ByteGepOf(step)) {
-                            auto *node = const_cast< llvm::GetElementPtrInst * >(ptradd);
-                            if (node != inst) {
-                                if (!visited.insert(node).second) {
-                                    break;
+                        if (first_visit) {
+                            const auto *int_base    = ByteGepIntBase(root_gep);
+                            const llvm::Value *step = inst;
+                            while (const auto *ptradd = ByteGepOf(step)) {
+                                auto *node = const_cast< llvm::GetElementPtrInst * >(ptradd);
+                                if (node != inst) {
+                                    if (!decided.insert(node).second) {
+                                        break;
+                                    }
+                                    demanded_of[node]   = full;
+                                    processed_dem[node] = full;
+                                    in_tree_set.insert(node);
+                                    tree_insts.push_back(node);
                                 }
-                                tree_insts.push_back(node);
+                                enqueue(node->getOperand(1), from_bitwise, full);
+                                step = node->getPointerOperand();
                             }
-                            work.push({ node->getOperand(1), from_bitwise });
-                            step = node->getPointerOperand();
-                        }
-                        if (int_base != nullptr) {
-                            auto *itp = const_cast< llvm::IntToPtrInst * >(int_base);
-                            if (visited.insert(itp).second) {
-                                tree_insts.push_back(itp);
+                            if (int_base != nullptr) {
+                                auto *itp = const_cast< llvm::IntToPtrInst * >(int_base);
+                                if (decided.insert(itp).second) {
+                                    demanded_of[itp]   = full;
+                                    processed_dem[itp] = full;
+                                    in_tree_set.insert(itp);
+                                    tree_insts.push_back(itp);
+                                }
+                                enqueue(itp->getOperand(0), from_bitwise, full);
                             }
-                            work.push({ itp->getOperand(0), from_bitwise });
+                            if (in_tree_set.insert(inst).second) {
+                                tree_insts.push_back(inst);
+                            }
                         }
-                        tree_insts.push_back(inst);
                         continue;
                     }
-                    tree_insts.push_back(inst);
+                    if (in_tree_set.insert(inst).second) {
+                        tree_insts.push_back(inst);
+                    }
+                    // Stop descending into operands that cannot affect any demanded bit
+                    // of `inst`. If a later DAG path raises `demanded_of[inst]`, `inst`
+                    // will be re-visited with the widened mask.
+                    if (v != root && constant_on_demand(inst, dem).has_value()) {
+                        continue;
+                    }
                     if (const auto *fsh = FunnelShiftOf(inst)) {
                         // The callee and the amount are not values to follow.
-                        work.push({ fsh->getArgOperand(0), true });
-                        work.push({ fsh->getArgOperand(1), true });
+                        const auto [amount, width] = FunnelShiftAmount(*fsh);
+                        const bool kLeft           = fsh->getIntrinsicID() == llvm::Intrinsic::fshl;
+                        const uint64_t wmask       = Bitmask(static_cast< uint32_t >(width));
+                        if (amount == 0) {
+                            enqueue(fsh->getArgOperand(kLeft ? 0 : 1), true, dem & wmask);
+                        } else {
+                            const uint64_t left  = kLeft ? amount : width - amount;
+                            const uint64_t right = width - left;
+                            const uint64_t dem_a = left < 64 ? ((dem >> left) & wmask) : 0;
+                            const uint64_t dem_b = right < 64 ? ((dem << right) & wmask) : 0;
+                            enqueue(fsh->getArgOperand(0), true, dem_a);
+                            enqueue(fsh->getArgOperand(1), true, dem_b);
+                        }
                         continue;
                     }
                     // A reversal of bits reads its operand bit by bit.
                     if (const auto *reverse = BitReverseOf(inst)) {
-                        work.push({ reverse->getArgOperand(0), true });
+                        enqueue(reverse->getArgOperand(0), true, value_mask(reverse->getArgOperand(0)));
+                        continue;
+                    }
+                    if (const auto *ctpop = CtPopOf(inst)) {
+                        enqueue(ctpop->getArgOperand(0), true, value_mask(ctpop->getArgOperand(0)));
                         continue;
                     }
                     // The overflow of a subtraction reads what it subtracts, the
@@ -1696,52 +1921,179 @@ namespace cobra {
                     // the tree, so the tree's identity tells two of them apart.
                     if (const auto overflow = OverflowOf(inst)) {
                         auto *op = const_cast< llvm::IntrinsicInst * >(overflow->op);
-                        if (visited.insert(op).second) {
+                        if (decided.insert(op).second) {
+                            demanded_of[op]   = full;
+                            processed_dem[op] = full;
+                            in_tree_set.insert(op);
                             tree_insts.push_back(op);
                         }
-                        work.push({ overflow->op->getArgOperand(0), false });
-                        work.push({ overflow->op->getArgOperand(1), false });
+                        enqueue(overflow->op->getArgOperand(0), false, value_mask(overflow->op->getArgOperand(0)));
+                        enqueue(overflow->op->getArgOperand(1), false, value_mask(overflow->op->getArgOperand(1)));
                         continue;
                     }
                     // A byte swap reads its operand bit by bit, like the shifts
                     // and masks it expands to.
                     if (const auto *bswap = ByteSwapOf(inst)) {
-                        work.push({ bswap->getArgOperand(0), true });
+                        enqueue(bswap->getArgOperand(0), true, value_mask(bswap->getArgOperand(0)));
                         continue;
                     }
                     // A minimum or maximum picks between two whole words, which
                     // is what a comparison feeding a `select` does, so its
                     // operands are followed the way a `select`'s arms are.
                     if (const auto *minmax = MinMaxOf(inst)) {
-                        work.push({ minmax->getArgOperand(0), from_bitwise });
-                        work.push({ minmax->getArgOperand(1), from_bitwise });
+                        enqueue(minmax->getArgOperand(0), from_bitwise, value_mask(minmax->getArgOperand(0)));
+                        enqueue(minmax->getArgOperand(1), from_bitwise, value_mask(minmax->getArgOperand(1)));
                         continue;
                     }
                     // An absolute value negates its operand on one arm, which
                     // reads it the way a subtraction does. The poison flag is
                     // not a value to follow.
                     if (const auto *abs = AbsOf(inst)) {
-                        work.push({ abs->getArgOperand(0), false });
+                        enqueue(abs->getArgOperand(0), false, value_mask(abs->getArgOperand(0)));
                         continue;
                     }
                     // A saturating operation adds or subtracts its operands
                     // before it compares anything, so it reads them the way an
                     // addition does.
                     if (const auto *saturating = SaturatingOf(inst)) {
-                        work.push({ saturating->getArgOperand(0), false });
-                        work.push({ saturating->getArgOperand(1), false });
+                        enqueue(saturating->getArgOperand(0), false, value_mask(saturating->getArgOperand(0)));
+                        enqueue(saturating->getArgOperand(1), false, value_mask(saturating->getArgOperand(1)));
                         continue;
                     }
                     // A freeze is not an operator, so it neither starts nor
                     // stops a bitwise reading: the boundary cut has to see the
                     // same thing through it that it would see without it.
                     if (IsTransparentFreeze(inst)) {
-                        work.push({ inst->getOperand(0), from_bitwise });
+                        enqueue(inst->getOperand(0), from_bitwise, dem);
                         continue;
                     }
                     const bool kReadsBitwise = IsBitwiseReaderOpcode(inst->getOpcode());
-                    for (auto &op : inst->operands()) {
-                        work.push({ op.get(), kReadsBitwise });
+                    const uint32_t iw = inst->getType()->isIntegerTy()
+                        ? inst->getType()->getIntegerBitWidth()
+                        : bw;
+                    const uint64_t vmask = value_mask(inst);
+                    const uint64_t eff_dem = dem & vmask;
+                    const uint32_t low_w =
+                        eff_dem == 0 ? 0 : static_cast< uint32_t >(64 - std::countl_zero(eff_dem));
+                    const uint64_t carry_mask = low_w == 0 ? 0 : Bitmask(low_w);
+                    switch (inst->getOpcode()) {
+                        case llvm::Instruction::And:
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                                enqueue(inst->getOperand(0), kReadsBitwise, eff_dem & LowWord(ci));
+                            } else if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(0))) {
+                                enqueue(inst->getOperand(1), kReadsBitwise, eff_dem & LowWord(ci));
+                            } else {
+                                enqueue(inst->getOperand(0), kReadsBitwise, eff_dem);
+                                enqueue(inst->getOperand(1), kReadsBitwise, eff_dem);
+                            }
+                            break;
+                        case llvm::Instruction::Or:
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                                enqueue(inst->getOperand(0), kReadsBitwise, eff_dem & ~LowWord(ci));
+                            } else if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(0))) {
+                                enqueue(inst->getOperand(1), kReadsBitwise, eff_dem & ~LowWord(ci));
+                            } else {
+                                enqueue(inst->getOperand(0), kReadsBitwise, eff_dem);
+                                enqueue(inst->getOperand(1), kReadsBitwise, eff_dem);
+                            }
+                            break;
+                        case llvm::Instruction::Xor:
+                            enqueue(inst->getOperand(0), kReadsBitwise, eff_dem);
+                            enqueue(inst->getOperand(1), kReadsBitwise, eff_dem);
+                            break;
+                        case llvm::Instruction::Shl:
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                                const uint64_t sh = ci->getValue().getLimitedValue(64);
+                                const uint64_t d = (sh >= bw || sh >= iw) ? 0 : ((eff_dem >> sh) & vmask);
+                                enqueue(inst->getOperand(0), kReadsBitwise, d);
+                            } else {
+                                enqueue(inst->getOperand(0), kReadsBitwise, vmask);
+                            }
+                            break;
+                        case llvm::Instruction::LShr:
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                                const uint64_t sh = ci->getValue().getLimitedValue(64);
+                                const uint64_t d =
+                                    (sh >= bw || (iw <= bw && sh >= iw)) ? 0 : ((eff_dem << sh) & vmask);
+                                enqueue(inst->getOperand(0), kReadsBitwise, d);
+                            } else {
+                                enqueue(inst->getOperand(0), kReadsBitwise, vmask);
+                            }
+                            break;
+                        case llvm::Instruction::AShr:
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                                const uint64_t sh = ci->getValue().getLimitedValue(64);
+                                if (sh < iw) {
+                                    uint64_t d = (sh < 64) ? ((eff_dem << sh) & Bitmask(iw)) : 0;
+                                    if ((eff_dem & (~Bitmask(iw - static_cast< uint32_t >(sh)) & Bitmask(iw))) != 0) {
+                                        d |= (uint64_t{ 1 } << (iw - 1));
+                                    }
+                                    enqueue(inst->getOperand(0), kReadsBitwise, d);
+                                }
+                            } else {
+                                enqueue(inst->getOperand(0), kReadsBitwise, vmask);
+                            }
+                            break;
+                        case llvm::Instruction::ZExt:
+                        case llvm::Instruction::Trunc:
+                            enqueue(inst->getOperand(0), kReadsBitwise, eff_dem);
+                            break;
+                        case llvm::Instruction::SExt: {
+                            const uint32_t sw = inst->getOperand(0)->getType()->getIntegerBitWidth();
+                            if (sw >= bw) {
+                                enqueue(inst->getOperand(0), kReadsBitwise, eff_dem);
+                            } else {
+                                uint64_t d = eff_dem & Bitmask(sw);
+                                if ((eff_dem & ~Bitmask(sw)) != 0) {
+                                    d |= (uint64_t{ 1 } << (sw - 1));
+                                }
+                                enqueue(inst->getOperand(0), kReadsBitwise, d);
+                            }
+                            break;
+                        }
+                        case llvm::Instruction::Add:
+                        case llvm::Instruction::Sub:
+                            enqueue(inst->getOperand(0), kReadsBitwise, carry_mask);
+                            enqueue(inst->getOperand(1), kReadsBitwise, carry_mask);
+                            break;
+                        case llvm::Instruction::Mul:
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1))) {
+                                const uint64_t cv = LowWord(ci) & vmask;
+                                if (cv != 0) {
+                                    const uint32_t tz = static_cast< uint32_t >(std::countr_zero(cv));
+                                    if (tz < low_w) {
+                                        const uint64_t d = std::has_single_bit(cv)
+                                            ? ((eff_dem >> tz) & vmask)
+                                            : Bitmask(low_w - tz);
+                                        enqueue(inst->getOperand(0), kReadsBitwise, d);
+                                    }
+                                }
+                            } else if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(0))) {
+                                const uint64_t cv = LowWord(ci) & vmask;
+                                if (cv != 0) {
+                                    const uint32_t tz = static_cast< uint32_t >(std::countr_zero(cv));
+                                    if (tz < low_w) {
+                                        const uint64_t d = std::has_single_bit(cv)
+                                            ? ((eff_dem >> tz) & vmask)
+                                            : Bitmask(low_w - tz);
+                                        enqueue(inst->getOperand(1), kReadsBitwise, d);
+                                    }
+                                }
+                            } else {
+                                enqueue(inst->getOperand(0), kReadsBitwise, carry_mask);
+                                enqueue(inst->getOperand(1), kReadsBitwise, carry_mask);
+                            }
+                            break;
+                        case llvm::Instruction::Select:
+                            enqueue(inst->getOperand(0), kReadsBitwise, 1);
+                            enqueue(inst->getOperand(1), kReadsBitwise, eff_dem);
+                            enqueue(inst->getOperand(2), kReadsBitwise, eff_dem);
+                            break;
+                        default:
+                            for (auto &op : inst->operands()) {
+                                enqueue(op.get(), kReadsBitwise, value_mask(op.get()));
+                            }
+                            break;
                     }
                 } else if (auto *phi = llvm::dyn_cast< llvm::PHINode >(v)) {
                     // Check if every incoming value is an instruction the
@@ -1776,17 +2128,49 @@ namespace cobra {
                     if (all_mba && try_phi_transparency && !PhiIsLoopCarried(phi)) {
                         auto *chosen       = phi->getIncomingValue(0);
                         phi_redirects[phi] = chosen;
-                        work.push({ chosen, from_bitwise });
+                        enqueue(chosen, from_bitwise, dem);
                     } else {
-                        if (std::find(leaves.begin(), leaves.end(), v) == leaves.end()) {
+                        if (in_leaf_set.insert(v).second) {
                             leaves.push_back(v);
                         }
                     }
                 } else {
                     if (!llvm::isa< llvm::ConstantInt >(v)) {
-                        if (std::find(leaves.begin(), leaves.end(), v) == leaves.end()) {
+                        if (in_leaf_set.insert(v).second) {
                             leaves.push_back(v);
                         }
+                    }
+                }
+            }
+
+            // Finalize constant substitutions for tree instructions (and dead
+            // operands of non-constant instructions such as `fshl`/`root`) whose
+            // final total demanded mask across all DAG paths proved them dead or
+            // constant. Both `TreeEvalPlan` and `BuildExprFromIRImpl` consult
+            // `phi_redirects` identically.
+            for (llvm::Instruction *ti : tree_insts) {
+                if (ti != root) {
+                    if (auto c = constant_on_demand(ti, demanded_of.lookup(ti))) {
+                        phi_redirects[ti] = llvm::ConstantInt::get(ti->getType(), *c);
+                        continue;
+                    }
+                }
+                const auto check_dead_op = [&](llvm::Value *op) {
+                    if (op != nullptr && !llvm::isa< llvm::ConstantInt >(op)
+                        && !llvm::isa< llvm::PHINode >(op) && op->getType()->isIntegerTy()
+                        && demanded_of.lookup(op) == 0 && !phi_redirects.contains(op))
+                    {
+                        phi_redirects[op] = llvm::ConstantInt::get(op->getType(), 0);
+                    }
+                };
+                if (const auto *fsh = FunnelShiftOf(ti)) {
+                    check_dead_op(fsh->getArgOperand(0));
+                    check_dead_op(fsh->getArgOperand(1));
+                } else if (!llvm::isa< llvm::CallBase >(ti) && ByteGepOf(ti) == nullptr
+                           && !OverflowOf(ti).has_value())
+                {
+                    for (llvm::Value *op : ti->operands()) {
+                        check_dead_op(op);
                     }
                 }
             }
@@ -2483,7 +2867,8 @@ namespace cobra {
         // The multiplications in the tree whose operands both depend on a
         // leaf: products of two variables, which a linear reading cannot hold.
         llvm::SmallVector< llvm::Instruction *, 4 > PolynomialMuls(
-            llvm::Instruction *root, const llvm::DenseSet< llvm::Value * > &visited_tree
+            llvm::Instruction *root, const llvm::DenseSet< llvm::Value * > &visited_tree,
+            const llvm::DenseMap< llvm::Value *, llvm::Value * > &phi_redirects
         ) {
             llvm::DenseMap< llvm::Value *, bool > depends_on_var;
 
@@ -2494,6 +2879,12 @@ namespace cobra {
                 }
 
                 if (llvm::isa< llvm::ConstantInt >(v)) {
+                    depends_on_var[v] = false;
+                    return false;
+                }
+                if (auto rit = phi_redirects.find(v);
+                    rit != phi_redirects.end() && llvm::isa< llvm::ConstantInt >(rit->second))
+                {
                     depends_on_var[v] = false;
                     return false;
                 }
@@ -2529,6 +2920,11 @@ namespace cobra {
                 if (!visited.insert(v).second) {
                     continue;
                 }
+                if (auto rit = phi_redirects.find(v);
+                    rit != phi_redirects.end() && llvm::isa< llvm::ConstantInt >(rit->second))
+                {
+                    continue;
+                }
                 check(v);
                 if (auto *inst = llvm::dyn_cast< llvm::Instruction >(v)) {
                     if (visited_tree.contains(inst) != 0u) {
@@ -2549,6 +2945,11 @@ namespace cobra {
                     continue;
                 }
                 if (visited_tree.contains(inst) == 0u) {
+                    continue;
+                }
+                if (auto rit = phi_redirects.find(inst);
+                    rit != phi_redirects.end() && llvm::isa< llvm::ConstantInt >(rit->second))
+                {
                     continue;
                 }
                 const bool lhs_dep = depends_on_var.lookup(inst->getOperand(0));
@@ -3897,7 +4298,8 @@ namespace cobra {
                     std::vector< llvm::Value * > own_leaves;
                     llvm::DenseMap< llvm::Value *, llvm::Value * > own_redirects;
                     CollectTree(&inst, own, own_insts, own_leaves, own_redirects, /*try_phi_transparency=*/false,
-                                max_nodes, cut_arith_under_bitwise, max_tree_nodes, opaque, reads_as, narrow);
+                                max_nodes, cut_arith_under_bitwise, max_tree_nodes, opaque, reads_as, narrow,
+                                demanded_mask & Bitmask(own));
                     own_width_tree_size = static_cast< uint32_t >(std::max< size_t >(own_insts.size(), 1));
                     own_width_tree.assign(own_insts.begin(), own_insts.end());
                 }
@@ -3948,7 +4350,7 @@ namespace cobra {
                     CollectTree(
                         &inst, bw, tree_insts, leaves, phi_redirects,
                         /*try_phi_transparency=*/true, max_nodes, cut_arith_under_bitwise,
-                        max_tree_nodes, held, reads_as, collect_narrow
+                        max_tree_nodes, held, reads_as, collect_narrow, demanded_mask
                     );
                     if (has_phi_redirect()
                         && (over_cap() || !VerifyPhiArms(&inst, phi_redirects, tree_insts, leaves)))
@@ -3959,7 +4361,7 @@ namespace cobra {
                         CollectTree(
                             &inst, bw, tree_insts, leaves, phi_redirects,
                             /*try_phi_transparency=*/false, max_nodes, cut_arith_under_bitwise,
-                            max_tree_nodes, held, reads_as, collect_narrow
+                            max_tree_nodes, held, reads_as, collect_narrow, demanded_mask
                         );
                     }
                 };
@@ -3991,18 +4393,21 @@ namespace cobra {
                     && shared_cut == nullptr && slice == nullptr && sum_group == nullptr
                     && inst.getOpcode() != llvm::Instruction::And
                     && llvm::any_of(leaves, [&](const llvm::Value *leaf) {
-                           const auto *sel = llvm::dyn_cast< llvm::SelectInst >(leaf);
-                           if (sel == nullptr) {
-                               return false;
+                           const llvm::ICmpInst *cmp = nullptr;
+                           const llvm::Instruction *holder = nullptr;
+                           if (const auto *sel = llvm::dyn_cast< llvm::SelectInst >(leaf)) {
+                               cmp    = llvm::dyn_cast< llvm::ICmpInst >(sel->getCondition());
+                               holder = sel;
+                           } else if (const auto *ic = llvm::dyn_cast< llvm::ICmpInst >(leaf)) {
+                               cmp    = ic;
+                               holder = ic;
                            }
-                           const auto *cmp =
-                               llvm::dyn_cast< llvm::ICmpInst >(sel->getCondition());
                            if (cmp == nullptr
                                || !llvm::isa< llvm::ConstantInt >(cmp->getOperand(1)))
                            {
                                return false;
                            }
-                           return llvm::all_of(sel->users(), [&](const llvm::User *u) {
+                           return llvm::all_of(holder->users(), [&](const llvm::User *u) {
                                const auto *ui = llvm::dyn_cast< llvm::Instruction >(u);
                                return ui != nullptr && llvm::is_contained(tree_insts, ui);
                            });
@@ -4017,7 +4422,7 @@ namespace cobra {
                 }
                 for (unsigned round = 0;; ++round) {
                     const llvm::DenseSet< llvm::Value * > collected(tree_insts.begin(), tree_insts.end());
-                    const auto products = PolynomialMuls(&inst, collected);
+                    const auto products = PolynomialMuls(&inst, collected, phi_redirects);
                     if (products.empty()) {
                         break;
                     }
@@ -4359,15 +4764,17 @@ namespace cobra {
                                   .spans_freeze  = spans_freeze,
                                   .spans_select  = llvm::any_of(
                                       tree_insts,
-                                      [](const llvm::Instruction *ti) {
-                                          return llvm::isa< llvm::SelectInst >(ti);
+                                      [&](const llvm::Instruction *ti) {
+                                          return llvm::isa< llvm::SelectInst >(ti)
+                                              && !phi_redirects.contains(ti);
                                       }
                                   ),
                                   .holds_comparison = llvm::any_of(
                                       tree_insts,
-                                      [](const llvm::Instruction *ti) {
-                                          return llvm::isa< llvm::ICmpInst >(ti)
-                                              || llvm::isa< llvm::SelectInst >(ti);
+                                      [&](const llvm::Instruction *ti) {
+                                          return (llvm::isa< llvm::ICmpInst >(ti)
+                                                  || llvm::isa< llvm::SelectInst >(ti))
+                                              && !phi_redirects.contains(ti);
                                       }
                                   ),
                                   .slice_extension = slice != nullptr ? slice->extension
@@ -4398,11 +4805,18 @@ namespace cobra {
                     llvm::SmallVector< llvm::Instruction *, 16 > full_insts;
                     std::vector< llvm::Value * > full_leaves;
                     llvm::DenseMap< llvm::Value *, llvm::Value * > full_redirects;
+                    const uint64_t wide_dem = demanded
+                        ? CandidateDemand(demanded(root), width, SliceExtension::kNone, false)
+                        : Bitmask(width);
                     CollectTree(
-                        root, width, full_insts, full_leaves, full_redirects, true, 0, false, max_tree_nodes
+                        root, width, full_insts, full_leaves, full_redirects, true, 0, false, max_tree_nodes,
+                        nullptr, nullptr, NarrowReading::kNone, wide_dem
                     );
+                    const bool wide_has_phi = llvm::any_of(full_redirects, [](const auto &entry) {
+                        return llvm::isa< llvm::PHINode >(entry.first);
+                    });
                     // The value(s) every path to the leaves passes through: the root over them.
-                    if (dominating_cut_of_wide_roots && full_redirects.empty()) {
+                    if (dominating_cut_of_wide_roots && !wide_has_phi) {
                         const auto doms = DominatingValues(root, full_insts, full_leaves);
                         for (uint32_t idx = 0; idx < doms.size(); ++idx) {
                             SharedCut over;
@@ -5286,7 +5700,7 @@ namespace cobra {
         llvm::DenseMap< llvm::Value *, llvm::Value * > phi_redirects;
         CollectTree(
             cand.root, bw, tree_insts, leaves, phi_redirects, /*try_phi_transparency=*/true, 0,
-            false, max_tree_nodes
+            false, max_tree_nodes, nullptr, nullptr, NarrowReading::kNone, cand.demanded_mask
         );
         const llvm::DenseSet< const llvm::Value * > tree_set(
             tree_insts.begin(), tree_insts.end()
@@ -5406,9 +5820,12 @@ namespace cobra {
         llvm::DenseMap< llvm::Value *, llvm::Value * > phi_redirects;
         CollectTree(
             cand.root, bw, tree_insts, leaves, phi_redirects, /*try_phi_transparency=*/true, 0,
-            false, max_tree_nodes
+            false, max_tree_nodes, nullptr, nullptr, NarrowReading::kNone, cand.demanded_mask
         );
-        if (!phi_redirects.empty()) {
+        if (llvm::any_of(phi_redirects, [](const auto &entry) {
+                return llvm::isa< llvm::PHINode >(entry.first);
+            }))
+        {
             return candidates;
         }
         const auto doms = DominatingValues(cand.root, tree_insts, leaves);
@@ -5453,7 +5870,7 @@ namespace cobra {
         llvm::DenseMap< llvm::Value *, llvm::Value * > phi_redirects;
         CollectTree(
             cand.root, bw, tree_insts, leaves, phi_redirects, /*try_phi_transparency=*/true, 0,
-            false, max_tree_nodes
+            false, max_tree_nodes, nullptr, nullptr, NarrowReading::kNone, cand.demanded_mask
         );
         // A condition widened to a word is the reading of conditions' business,
         // not this one's: it is one bit, which the corners do see.
@@ -5505,17 +5922,18 @@ namespace cobra {
         }
         const uint64_t mask = Bitmask(cand.bitwidth);
         auto leaf           = Expr::Variable(index);
+        uint64_t zero_mask  = mask;
         if (const uint32_t width = cand.leaf_widths[index]; width != 0) {
-            leaf = Expr::BitwiseAnd(std::move(leaf), Expr::Constant(Bitmask(width)));
+            zero_mask &= Bitmask(width);
         }
-        if (index < cand.leaf_bits.size()) {
-            const auto &bits = cand.leaf_bits[index];
-            if (bits.zero != 0) {
-                leaf = Expr::BitwiseAnd(std::move(leaf), Expr::Constant(~bits.zero & mask));
-            }
-            if (bits.one != 0) {
-                leaf = Expr::BitwiseOr(std::move(leaf), Expr::Constant(bits.one & mask));
-            }
+        if (index < cand.leaf_bits.size() && cand.leaf_bits[index].zero != 0) {
+            zero_mask &= ~cand.leaf_bits[index].zero;
+        }
+        if (zero_mask != mask) {
+            leaf = Expr::BitwiseAnd(std::move(leaf), Expr::Constant(zero_mask));
+        }
+        if (index < cand.leaf_bits.size() && cand.leaf_bits[index].one != 0) {
+            leaf = Expr::BitwiseOr(std::move(leaf), Expr::Constant(cand.leaf_bits[index].one & mask));
         }
         return leaf;
     }

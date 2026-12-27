@@ -3155,8 +3155,7 @@ namespace cobra {
                     .expr = std::move(prop), .verified = false, .affine_reading = true });
             };
             auto make_leaf = [&]() -> std::unique_ptr< Expr > {
-                return lw < bw ? Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(lmask))
-                               : Expr::Variable(0);
+                return LeafExpr(cand, 0);
             };
 
             // 1. Equality against a unique witness value `x == C`.
@@ -3285,6 +3284,22 @@ namespace cobra {
             CobraStatistics &stats, bool allow_comparison_probe = true
         ) {
             RestedOnUnknown() = false;
+            // Zero-leaf candidates (e.g. expressions whose demanded bits proved
+            // every operand dead during collection) evaluate directly to a constant.
+            if (cand.var_names.empty() && cand.expr != nullptr && cand.bitwidth >= 1
+                && cand.bitwidth <= 64)
+            {
+                const uint64_t val =
+                    EvalExpr(*cand.expr, {}, cand.bitwidth) & cand.demanded_mask & Bitmask(cand.bitwidth);
+                verdict = SolveVerdict::kSolved;
+                return std::make_shared< const CandidateOutcome >(CandidateOutcome{
+                    .expr               = Expr::Constant(val),
+                    .real_vars          = {},
+                    .real_var_positions = {},
+                    .accepted_unknown   = false,
+                    .verified           = false,
+                    .affine_reading     = true });
+            }
             const bool cut = cand.node_limit == kBooleanCutLimit;
             // A rewrite of a cut taken for a `select` on a narrow comparison is
             // taken only when it compares nothing (`comparison_free_only`).
@@ -3358,9 +3373,7 @@ namespace cobra {
             if (cand.comparison_free_only) {
                 verdict = SolveVerdict::kUnsolved;
             }
-            if (live_affine != nullptr || cmp_probe != nullptr || verdict != SolveVerdict::kUnsolved
-                || (cut && !cand.comparison_free_only))
-            {
+            if (live_affine != nullptr || cmp_probe != nullptr || verdict != SolveVerdict::kUnsolved) {
                 return or_affine(outcome);
             }
             // The cut taken for a `select` on a narrow comparison was read with its
@@ -3375,12 +3388,29 @@ namespace cobra {
                 RejectReason() = reason
                     + (RejectReason().empty() || RejectReason() == reason ? "" : "; " + RejectReason());
             };
-            if (cut && cand.comparison_free_only) {
-                if (auto ordinary = compares_nothing(ProposeOrdinaryRewrite(cand, options, verdict, stats))) {
+            const auto cmp_free_if_cut = [&](OutcomeCache::Entry entry) -> OutcomeCache::Entry {
+                if (cut && entry != nullptr && entry->expr != nullptr
+                    && ContainsComparison(*entry->expr))
+                {
+                    return nullptr;
+                }
+                return entry;
+            };
+            if (cut) {
+                if (auto ordinary =
+                        cmp_free_if_cut(compares_nothing(ProposeOrdinaryRewrite(cand, options, verdict, stats))))
+                {
                     return ordinary;
                 }
                 verdict = SolveVerdict::kUnsolved;
                 append();
+                if (!cand.comparison_free_only) {
+                    if (auto freed = cmp_free_if_cut(ProposeFreeLeafRewrite(cand, options, stats))) {
+                        verdict = SolveVerdict::kSolved;
+                        return freed;
+                    }
+                    return or_affine(outcome);
+                }
             }
             if (auto freed = compares_nothing(ProposeFreeLeafRewrite(cand, options, stats))) {
                 verdict = SolveVerdict::kSolved;
@@ -5240,7 +5270,10 @@ namespace cobra {
         class SharedConstantProducts
         {
           public:
-            SharedConstantProducts(llvm::Function &f, const llvm::DominatorTree &dominators)
+            SharedConstantProducts(
+                llvm::Function &f, const llvm::DominatorTree &dominators,
+                DemandedBitsOracle &demanded_bits
+            )
                 : kind_(f.getContext().getMDKindID(kHeldProductMD)) {
                 struct Member
                 {
@@ -5303,6 +5336,12 @@ namespace cobra {
                                 ze != nullptr && ze->getOperand(0) == narrow_base)
                             {
                                 matches_base = true;
+                            } else if (const auto *se = llvm::dyn_cast< llvm::SExtInst >(wide_op);
+                                       se != nullptr && se->getOperand(0) == narrow_base
+                                       && se->getSrcTy()->isIntegerTy()
+                                       && se->getSrcTy()->getIntegerBitWidth() >= narrow_w)
+                            {
+                                matches_base = true;
                             }
                         }
                         if (!matches_base) {
@@ -5337,26 +5376,84 @@ namespace cobra {
                     if (members.size() < 2 || llvm::is_contained(dead, operand)) {
                         continue;
                     }
-                    // One family per odd factor.
+                    // One family per odd factor, prioritizing odd factors that already
+                    // have an unshifted positive representative (`x * odd`), so sibling
+                    // products whose multipliers agree modulo `2^K` on all their demanded
+                    // bits unify onto the existing anchor.
                     llvm::SmallVector< uint64_t, 4 > odds;
                     for (const auto &member : members) {
                         if (!llvm::is_contained(odds, member.factor.odd)) {
                             odds.push_back(member.factor.odd);
                         }
                     }
+                    const auto has_direct_anchor = [&](uint64_t o) {
+                        return llvm::any_of(members, [&](const Member &m) {
+                            return !m.is_narrow && m.factor.odd == o && m.factor.shift == 0
+                                && !m.factor.negated;
+                        });
+                    };
+                    std::stable_sort(odds.begin(), odds.end(), [&](uint64_t a, uint64_t b) {
+                        return has_direct_anchor(a) && !has_direct_anchor(b);
+                    });
+                    llvm::SmallPtrSet< const llvm::BinaryOperator *, 8 > claimed;
                     for (const uint64_t odd : odds) {
                         llvm::SmallVector< Member, 4 > family;
                         for (const auto &member : members) {
+                            if (claimed.contains(member.product)) {
+                                continue;
+                            }
                             if (member.factor.odd == odd) {
                                 family.push_back(member);
+                                continue;
+                            }
+                            // Demanded-bit congruence unification: if `member` computes
+                            // `x * c_b` and `±((x * odd) << member.factor.shift)` agrees
+                            // with `x * c_b` on every demanded bit of `member.product`
+                            // (i.e. `2^K | (c_a - c_b)` with `demanded(member) < 2^K`),
+                            // unify `member` into `odd`'s shared-product family.
+                            if (!member.is_narrow && member.product->getType()->isIntegerTy()
+                                && member.product->getType()->getIntegerBitWidth() <= 64)
+                            {
+                                const uint32_t mw    = member.product->getType()->getIntegerBitWidth();
+                                const uint64_t wmask = Bitmask(mw);
+                                const uint64_t c_b   = ((member.factor.negated
+                                                           ? (0ULL - member.factor.odd)
+                                                           : member.factor.odd)
+                                                        << member.factor.shift)
+                                    & wmask;
+                                uint64_t dem_b = UINT64_MAX;
+                                bool matched   = false;
+                                for (const bool neg : { false, true }) {
+                                    const uint64_t c_a =
+                                        ((neg ? (0ULL - odd) : odd) << member.factor.shift) & wmask;
+                                    const uint64_t diff = (c_a - c_b) & wmask;
+                                    const uint32_t agree_bits =
+                                        diff == 0 ? mw : static_cast< uint32_t >(std::countr_zero(diff));
+                                    if (agree_bits == 0) {
+                                        continue;
+                                    }
+                                    if (dem_b == UINT64_MAX) {
+                                        dem_b = demanded_bits.MaskOf(member.product) & wmask;
+                                    }
+                                    if (dem_b != 0 && (dem_b & ~Bitmask(agree_bits)) == 0) {
+                                        Member unified          = member;
+                                        unified.factor.odd      = odd;
+                                        unified.factor.negated  = neg;
+                                        family.push_back(unified);
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                                (void) matched;
                             }
                         }
-                        const bool related = llvm::any_of(family, [&](const Member &a) {
-                            return llvm::any_of(family, [&](const Member &b) {
-                                return a.is_narrow != b.is_narrow || a.factor.shift != b.factor.shift
-                                    || a.factor.negated != b.factor.negated;
-                            });
-                        });
+                        const bool related = family.size() >= 2
+                            && llvm::any_of(family, [&](const Member &a) {
+                                   return llvm::any_of(family, [&](const Member &b) {
+                                       return a.is_narrow != b.is_narrow || a.factor.shift != b.factor.shift
+                                           || a.factor.negated != b.factor.negated;
+                                   });
+                               });
                         if (!related) {
                             continue;
                         }
@@ -5396,6 +5493,9 @@ namespace cobra {
                         }
                         if (!has_common_consumer) {
                             continue;
+                        }
+                        for (const auto &member : family) {
+                            claimed.insert(member.product);
                         }
                         llvm::BinaryOperator *shared = nullptr;
                         for (const auto &member : family) {
@@ -7557,9 +7657,10 @@ namespace cobra {
         // run reports a change only for what it rewrote; the analyses are
         // invalidated here and again at the end, since the products were swapped
         // for others of the same value.
+        DemandedBitsOracle demanded_bits(f, stats, AM, options_.check_demanded_bits);
         std::optional< SharedConstantProducts > shared_products;
         if (options_.constant_product_reading == ConstantProductReading::kSharedLeaf) {
-            shared_products.emplace(f, fn_dominators);
+            shared_products.emplace(f, fn_dominators, demanded_bits);
             if (!shared_products->Any()) {
                 shared_products.reset();
             }
@@ -7572,6 +7673,7 @@ namespace cobra {
         if (shared_products) {
             changed = changed || shared_products->Merged();
             invalidate_instructions();
+            demanded_bits.Invalidate();
         }
         const HeldConstantProducts held_products(shared_products ? shared_products->Kind() : 0);
         const auto restore_products = llvm::make_scope_exit([&] {
@@ -7581,7 +7683,6 @@ namespace cobra {
             }
         });
 
-        DemandedBitsOracle demanded_bits(f, stats, AM, options_.check_demanded_bits);
         const DemandedMaskFn demanded = [&](llvm::Instruction *inst) {
             return demanded_bits.MaskOf(inst);
         };
@@ -8881,6 +8982,32 @@ namespace cobra {
                             reuse.created.erase(cast);
                             cast->eraseFromParent();
                         }
+                    } else if (auto *sel = llvm::dyn_cast< llvm::SelectInst >(new_val);
+                               sel != nullptr && reuse.created.contains(sel) && sel->use_empty()
+                               && llvm::isa< llvm::ConstantInt >(sel->getTrueValue())
+                               && llvm::isa< llvm::ConstantInt >(sel->getFalseValue()))
+                    {
+                        const uint32_t root_bw = root_type->getIntegerBitWidth();
+                        const uint64_t rmask   = Bitmask(root_bw);
+                        const uint64_t tv =
+                            llvm::cast< llvm::ConstantInt >(sel->getTrueValue())->getZExtValue() & rmask;
+                        const uint64_t fv =
+                            llvm::cast< llvm::ConstantInt >(sel->getFalseValue())->getZExtValue() & rmask;
+                        llvm::Value *cond = sel->getCondition();
+                        if (tv == fv) {
+                            new_val = llvm::ConstantInt::get(root_type, tv);
+                        } else if (fv == 0 && tv == 1) {
+                            new_val = builder.CreateZExt(cond, root_type, "cobra.narrow");
+                        } else if (fv == 0 && tv == rmask) {
+                            new_val = builder.CreateSExt(cond, root_type, "cobra.narrow");
+                        } else {
+                            new_val = builder.CreateSelect(
+                                cond, llvm::ConstantInt::get(root_type, tv),
+                                llvm::ConstantInt::get(root_type, fv), "cobra.narrow"
+                            );
+                        }
+                        reuse.created.erase(sel);
+                        sel->eraseFromParent();
                     } else {
                         new_val = builder.CreateTrunc(new_val, root_type, "cobra.narrow");
                     }

@@ -34,8 +34,7 @@ define i64 @masked_lshr_or_neg2(i32 %v) {
 ; CHECK-LABEL: @masked_ashr_30_and_neg2(
 ; CHECK-NOT: ashr i32
 ; CHECK: %cmp = icmp eq i64 %x, 0
-; CHECK: select i1 %cmp, i64 4294967295, i64 0
-; CHECK: trunc i64 {{.*}} to i32
+; CHECK: sext i1 %cmp to i32
 ; CHECK: ret i32
 define i32 @masked_ashr_30_and_neg2(i64 %x) {
   %neg = sub i64 0, %x
