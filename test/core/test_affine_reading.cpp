@@ -197,4 +197,55 @@ namespace cobra {
         ExpectSameFunction(*m_tree, *m_ans, 1, 64, 0xFFFFFFFFULL);
     }
 
+    // Empirical 1-bit sensitivity discovery recovers masked carry-sub MBA identities
+    // even when the raw leaf appears unmasked in a carry subtree, without misfiring on
+    // 1-bit-only two-valued functions or non-affine bitwise mixes.
+    TEST(AffineReading, SensitiveLeafMasksRecoverMaskedCarrySubAndRejectNonAffine) {
+        // `((x + 65535) & 12345) - (-(x & 65535) & ~12345) == (x & 65535) + 12345`.
+        const uint64_t m = 0xFFFFULL;
+        const uint64_t c = 12345ULL;
+        auto lhs = Expr::BitwiseAnd(Expr::Add(Expr::Variable(0), Expr::Constant(m)), Expr::Constant(c));
+        auto rhs = Expr::BitwiseAnd(
+            Expr::Negate(Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(m))), Expr::Constant(~c)
+        );
+        auto tree   = Expr::Add(std::move(lhs), Expr::Negate(std::move(rhs)));
+        auto answer = ReadAsAffineOfLeaves(*tree, Leaves(1), 64, UINT64_MAX);
+        ASSERT_NE(answer, nullptr);
+        EXPECT_LE(Nodes(*answer), 5u);
+        ExpectSameFunction(*tree, *answer, 1, 64, UINT64_MAX);
+
+        // Negative: 1-bit-only two-valued term `((x | -2) + 2) * 194` stays out of
+        // affine recovery so `two-valued-selects` owns single-bit selects.
+        auto single_bit = Expr::Mul(
+            Expr::Add(Expr::BitwiseOr(Expr::Variable(0), Expr::Constant(UINT64_MAX - 1)), Expr::Constant(2)),
+            Expr::Constant(194)
+        );
+        EXPECT_EQ(ReadAsAffineOfLeaves(*single_bit, Leaves(1), 64, UINT64_MAX), nullptr);
+
+        // Negative: non-affine masked bitwise product `(x & 0xFFFF) * (y & 0xFFFF)`.
+        auto non_affine = Expr::Mul(
+            Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(m)),
+            Expr::BitwiseAnd(Expr::Variable(1), Expr::Constant(m))
+        );
+        EXPECT_EQ(ReadAsAffineOfLeaves(*non_affine, Leaves(2), 64, UINT64_MAX), nullptr);
+    }
+
+    // Top-bit splitting in `Build`: `8 * (x & 0xFFFFFFFF) - 0x3FFFFFFFC * ((x >> 31) & 1)`
+    // simplifies to `8 * (x & 0x7FFFFFFF) + 4 * ((x >> 31) & 1)` (branchless, compact).
+    TEST(AffineReading, SplitsTopBitWhenSignCoefficientCollapses) {
+        const uint64_t adj = static_cast< uint64_t >(-17179869180LL);
+        auto sign_bit      = Expr::LogicalShr(Narrow(0, 32), 31);
+        auto tree          = Expr::Add(
+            Expr::Mul(Expr::Constant(8), Narrow(0, 32)),
+            Expr::Mul(Expr::Constant(adj), std::move(sign_bit))
+        );
+        std::vector< std::unique_ptr< Expr > > leaves;
+        leaves.push_back(Narrow(0, 32));
+        auto answer = ReadAsAffineOfLeaves(*tree, leaves, 64, UINT64_MAX);
+        ASSERT_NE(answer, nullptr);
+        ExpectSameFunction(*tree, *answer, 1, 64, UINT64_MAX);
+        // Must collapse the large negative sign constant to `+4` on the top bit.
+        EXPECT_EQ(Render(*answer, { "x" }).find("17179869180"), std::string::npos);
+    }
+
 } // namespace cobra

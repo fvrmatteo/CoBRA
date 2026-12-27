@@ -1003,10 +1003,49 @@ namespace cobra {
             return uint64_t{ 1 } << (ty->getIntegerBitWidth() - 1);
         }
 
-        // True when `cond` is a pure 1-bit expression whose leaves are strictly
-        // `trunc iN -> i1` (or `i1` constants), guaranteeing that every probe
-        // evaluates `cond` strictly inside `{0, 1}` with zero opaque `i1` leaves.
-        bool IsBitTestSelectCondition(const llvm::Value *cond, unsigned depth = 0) {
+        // True when `cond` is a pure 1-bit test whose leaves are strictly `trunc iN -> i1`,
+        // narrow/full-width single-bit / sign-bit `icmp`s, or `i1` constants, guaranteeing
+        // every probe evaluates `cond` strictly inside `{0, 1}` with zero opaque `i1` leaves.
+        bool IsBitTestICmp(const llvm::ICmpInst &cmp, uint32_t bw, NarrowReading narrow) {
+            const auto *opTy = cmp.getOperand(0)->getType();
+            if (!opTy->isIntegerTy()) {
+                return false;
+            }
+            const uint32_t w = opTy->getIntegerBitWidth();
+            if (w < 2 || w > bw) {
+                return false;
+            }
+            if (w < bw && narrow == NarrowReading::kNone) {
+                return false;
+            }
+            const auto *rhs = llvm::dyn_cast< llvm::ConstantInt >(cmp.getOperand(1));
+            if (rhs == nullptr) {
+                return false;
+            }
+            const auto pred = cmp.getPredicate();
+            if ((pred == llvm::CmpInst::ICMP_SLT && rhs->isZero())
+                || (pred == llvm::CmpInst::ICMP_SGT && rhs->isMinusOne()))
+            {
+                return true;
+            }
+            if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE) {
+                if (const auto *andOp = llvm::dyn_cast< llvm::BinaryOperator >(cmp.getOperand(0));
+                    andOp != nullptr && andOp->getOpcode() == llvm::Instruction::And)
+                {
+                    if (const auto *m = llvm::dyn_cast< llvm::ConstantInt >(andOp->getOperand(1));
+                        m != nullptr && m->getValue().isPowerOf2()
+                        && (rhs->isZero() || rhs->getValue() == m->getValue()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        bool IsBitTestSelectCondition(
+            const llvm::Value *cond, uint32_t bw, NarrowReading narrow, unsigned depth = 0
+        ) {
             if (cond == nullptr || !cond->getType()->isIntegerTy(1) || depth > 4) {
                 return false;
             }
@@ -1017,13 +1056,16 @@ namespace cobra {
                 const auto *srcTy = trunc->getOperand(0)->getType();
                 return srcTy->isIntegerTy() && srcTy->getIntegerBitWidth() <= 64;
             }
+            if (const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(cond)) {
+                return IsBitTestICmp(*cmp, bw, narrow);
+            }
             if (const auto *bin = llvm::dyn_cast< llvm::BinaryOperator >(cond)) {
                 const unsigned op = bin->getOpcode();
                 if (op == llvm::Instruction::And || op == llvm::Instruction::Or
                     || op == llvm::Instruction::Xor)
                 {
-                    return IsBitTestSelectCondition(bin->getOperand(0), depth + 1)
-                        && IsBitTestSelectCondition(bin->getOperand(1), depth + 1);
+                    return IsBitTestSelectCondition(bin->getOperand(0), bw, narrow, depth + 1)
+                        && IsBitTestSelectCondition(bin->getOperand(1), bw, narrow, depth + 1);
                 }
             }
             return false;
@@ -1036,7 +1078,9 @@ namespace cobra {
                 return bw == gep->getOperand(1)->getType()->getIntegerBitWidth();
             }
             if (const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(inst)) {
-                if (ComparesExactlyNarrow(*cmp, bw, narrow_comparisons)) {
+                if (ComparesExactlyNarrow(*cmp, bw, narrow_comparisons)
+                    || IsBitTestICmp(*cmp, bw, narrow_comparisons))
+                {
                     return true;
                 }
                 return IsTreeWidthInt(cmp->getOperand(0), bw)
@@ -1096,7 +1140,7 @@ namespace cobra {
                 }
                 if (llvm::isa< llvm::ConstantInt >(inst->getOperand(1))
                     && llvm::isa< llvm::ConstantInt >(inst->getOperand(2))
-                    && IsBitTestSelectCondition(cond))
+                    && IsBitTestSelectCondition(cond, bw, narrow_comparisons))
                 {
                     return true;
                 }
@@ -2356,6 +2400,9 @@ namespace cobra {
                 if (const uint64_t sign = SignBitOfExtensionSource(inst, tree_width);
                     inst->getOpcode() == llvm::Instruction::SExt && sign != 0)
                 {
+                    if (sign == 1) {
+                        return Expr::Negate(std::move(child));
+                    }
                     auto flipped = Expr::BitwiseXor(std::move(child), Expr::Constant(sign));
                     return mask_to_width(
                         Expr::Add(std::move(flipped), Expr::Constant((~sign + 1) & mask))

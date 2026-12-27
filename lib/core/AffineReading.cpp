@@ -1,6 +1,7 @@
 #include "cobra/core/AffineReading.h"
 
 #include "cobra/core/BitWidth.h"
+#include "cobra/core/CompiledExpr.h"
 #include "cobra/core/ExprCost.h"
 #include "cobra/core/SignatureChecker.h"
 
@@ -170,6 +171,29 @@ namespace cobra {
                     add(Term(a, std::move(extended), bitwidth));
                     continue;
                 }
+                // `a * L + c * s == a * (L & ~2^t) + (c + a * 2^t) * s` where `s = (L >> t) & 1`.
+                // When `c' = (c + a * 2^t) & mask` collapses a large non-power-of-2 constant `c`
+                // to zero or a power-of-2 shift (e.g. wide-shift sign-bit adjustment), split `L`
+                // into its low bits and top bit so the rewrite is branchless and compact.
+                if (range.sign && c != 0 && (a & Bitmask(span)) != 0) {
+                    const uint64_t c_split    = (c + a * sign_bit) & mask;
+                    const bool c_simple       = (c == 1 || c == mask || std::has_single_bit(c));
+                    const bool split_simple   = (c_split == 0 || std::has_single_bit(c_split));
+                    if (split_simple && !c_simple) {
+                        const uint64_t low_mask = (range.base | range.free) & ~sign_bit;
+                        auto low_leaf =
+                            Expr::BitwiseAnd(CloneExpr(*leaves[leaf]), Expr::Constant(low_mask));
+                        add(Term(a, std::move(low_leaf), bitwidth));
+                        if (c_split != 0) {
+                            auto top = Expr::LogicalShr(CloneExpr(*leaves[leaf]), range.top);
+                            if (((range.base | range.free) >> (range.top + 1)) != 0) {
+                                top = Expr::BitwiseAnd(std::move(top), Expr::Constant(1));
+                            }
+                            add(Term(Signed(c_split, bits, bitwidth), std::move(top), bitwidth));
+                        }
+                        continue;
+                    }
+                }
                 if ((a & Bitmask(span)) != 0) {
                     // On bits the leaf's masks leave alone the masks say nothing:
                     // a narrow leaf under a reader of its own width is the variable.
@@ -239,6 +263,72 @@ namespace cobra {
             for (size_t i = 0; i < count; ++i) {
                 if (unmasked[i] || masks[i] == 0) {
                     masks[i] = full;
+                }
+            }
+            return masks;
+        }
+
+        // Empirical 1-bit sensitivity discovery: for each leaf `i`, probe flipping every
+        // free bit `b` across deterministic base inputs. Any bit whose flip never changes
+        // the root under `demanded` is insensitive; fitting an affine/xor form over
+        // `leaves[i] & sensitive_i` recovers masked-input MBA identities (carry-sub,
+        // shifted-carry-xor, masked-sub-xor) even when the raw leaf appears unmasked in
+        // carry subtrees. Every proposed rewrite is verified by full SMT proof before use.
+        std::vector< uint64_t > ComputeSensitiveLeafMasks(
+            const Expr &expr, const std::vector< std::unique_ptr< Expr > > &leaves,
+            uint32_t bitwidth, uint64_t demanded
+        ) {
+            const uint64_t full = Bitmask(bitwidth);
+            const size_t count  = leaves.size();
+            std::vector< uint64_t > masks(count, full);
+            if (count == 0 || count > 4 || bitwidth == 0 || bitwidth > 64) {
+                return masks;
+            }
+            const uint64_t dmask = demanded & full;
+            const auto compiled  = CompileExpr(expr, bitwidth);
+            std::vector< uint64_t > stack(compiled.stack_size);
+            std::mt19937_64 rng(0x5E451717ULL ^ std::hash< Expr >{}(expr));
+            constexpr size_t kBaseProbes = 6;
+            std::array< std::vector< uint64_t >, kBaseProbes > bases;
+            std::array< uint64_t, kBaseProbes > base_vals{};
+            for (size_t p = 0; p < kBaseProbes; ++p) {
+                bases[p].resize(count);
+                for (size_t i = 0; i < count; ++i) {
+                    bases[p][i] = (p == 0 ? 0ULL : (p == 1 ? full : (rng() & full)));
+                }
+                base_vals[p] = EvalCompiledExpr(compiled, bases[p], stack) & dmask;
+            }
+            const std::vector< uint64_t > zeros(count, 0);
+            for (size_t i = 0; i < count; ++i) {
+                if (leaves[i] == nullptr) {
+                    continue;
+                }
+                std::vector< uint64_t > ones(count, 0);
+                ones[i] = full;
+                const uint64_t free =
+                    (EvalExpr(*leaves[i], zeros, bitwidth) ^ EvalExpr(*leaves[i], ones, bitwidth))
+                    & full;
+                uint64_t sensitive = 0;
+                uint64_t rem       = free;
+                while (rem != 0) {
+                    const uint32_t b   = static_cast< uint32_t >(std::countr_zero(rem));
+                    rem               &= rem - 1;
+                    const uint64_t bit = uint64_t{ 1 } << b;
+                    bool affects       = false;
+                    for (size_t p = 0; p < kBaseProbes; ++p) {
+                        auto input  = bases[p];
+                        input[i]   ^= bit;
+                        if ((EvalCompiledExpr(compiled, input, stack) & dmask) != base_vals[p]) {
+                            affects = true;
+                            break;
+                        }
+                    }
+                    if (affects) {
+                        sensitive |= bit;
+                    }
+                }
+                if (std::popcount(sensitive) >= 2 && sensitive != free) {
+                    masks[i] = sensitive;
                 }
             }
             return masks;
@@ -431,6 +521,9 @@ namespace cobra {
                 uint64_t slope = df >> k;
                 const uint32_t low_span = bits - k;
                 slope = Signed(slope, low_span, bitwidth);
+                if ((slope & mask) == 0) {
+                    continue;
+                }
 
                 // Build table indexed strictly by `lx & rmask` (matching emitted `leaf & rmask`).
                 std::array< uint64_t, 4 > table{};
@@ -611,6 +704,29 @@ namespace cobra {
         if (tightened) {
             if (auto masked = ReadAsAffineOfLeavesImpl(expr, masked_leaves, bitwidth, demanded)) {
                 return masked;
+            }
+        }
+        const auto sens_masks = ComputeSensitiveLeafMasks(expr, leaves, bitwidth, demanded);
+        bool sens_tightened   = false;
+        std::vector< std::unique_ptr< Expr > > sens_leaves;
+        sens_leaves.reserve(leaves.size());
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            if (sens_masks[i] != full && sens_masks[i] != masks[i]) {
+                sens_tightened = true;
+                sens_leaves.push_back(
+                    Expr::BitwiseAnd(CloneExpr(*leaves[i]), Expr::Constant(sens_masks[i]))
+                );
+            } else if (sens_masks[i] != full) {
+                sens_leaves.push_back(
+                    Expr::BitwiseAnd(CloneExpr(*leaves[i]), Expr::Constant(sens_masks[i]))
+                );
+            } else {
+                sens_leaves.push_back(CloneExpr(*leaves[i]));
+            }
+        }
+        if (sens_tightened) {
+            if (auto sens = ReadAsAffineOfLeavesImpl(expr, sens_leaves, bitwidth, demanded)) {
+                return sens;
             }
         }
         if (leaves.size() == 1 && leaves[0] != nullptr) {
