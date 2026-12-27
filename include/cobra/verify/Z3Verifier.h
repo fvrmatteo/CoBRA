@@ -2,6 +2,7 @@
 
 #include "cobra/core/Expr.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -50,10 +51,13 @@ namespace cobra {
         // tens of milliseconds (median 70 ms, at most 150 ms over 176 of them), a
         // millisecond's head start found none, and the sweep then spent the whole
         // budget on each. 150 ms finds them all.
-        uint32_t sweep_head_start_ms = 150;
+        uint32_t sweep_head_start_ms = 40;
         // How products by constants are written for the solver, in every question
         // asked under these settings: an expression's, an LLVM function's.
         ConstantProductEncoding constant_products = ConstantProductEncoding::kRelated;
+        // Optional cooperative cancellation flag checked by solver terminators.
+        // Runtime-only (never part of cache keys).
+        const std::atomic< bool > *cancel = nullptr;
     };
 
     struct Z3VerifyResult

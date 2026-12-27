@@ -69,18 +69,20 @@ namespace cobra {
         COBRA_TRACE(
             "CoeffSplitter", "SplitCoefficients: vars={} bitwidth={}", num_vars, bitwidth
         );
-        assert(bitwidth >= 2);
         const size_t kLen = size_t{ 1 } << num_vars;
         assert(cob.size() == kLen);
         assert(singleton_at_2.empty() || singleton_at_2.size() == num_vars);
-
-        const uint64_t kModMask = Bitmask(bitwidth);
-        const uint64_t kHalfMod = Bitmask(bitwidth - 1);
 
         SplitResult result;
         result.and_coeffs.resize(kLen);
         result.mul_coeffs.resize(kLen, 0);
         for (size_t i = 0; i < kLen; ++i) { result.and_coeffs[i] = cob[i]; }
+        if (bitwidth < 2) {
+            return result;
+        }
+
+        const uint64_t kModMask = Bitmask(bitwidth);
+        const uint64_t kHalfMod = Bitmask(bitwidth - 1);
 
         // Precompute inverse table: odd_inverses[deg] = (2^{deg-1} - 1)^{-1}
         // mod 2^{bitwidth-1}.  deg ranges over [2, max(num_vars, 2)].

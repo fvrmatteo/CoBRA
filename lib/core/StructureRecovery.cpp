@@ -35,7 +35,9 @@ namespace cobra {
                     {
                         return static_cast< AtomId >(k);
                     }
-                    if (StructuralHash(*info.original_subtree) == StructuralHash(basis)) {
+                    if (StructuralHash(*info.original_subtree) == StructuralHash(basis)
+                        && ExprStructurallyEqual(*info.original_subtree, basis))
+                    {
                         return static_cast< AtomId >(k);
                     }
                 }
@@ -134,8 +136,11 @@ namespace cobra {
             auto decomp      = DecomposeAtom(ir.atom_table[term.atom_id], kMod);
             if (!decomp.valid) { continue; }
 
+            auto [repr_it, inserted] = basis_repr.emplace(decomp.basis_hash, decomp.basis);
+            if (!inserted && !ExprStructurallyEqual(*repr_it->second, *decomp.basis)) {
+                continue;
+            }
             in_group[i] = true;
-            basis_repr.emplace(decomp.basis_hash, decomp.basis);
             basis_groups[decomp.basis_hash].push_back(
                 { .coeff = term.coeff, .mask = decomp.mask, .atom_id = term.atom_id }
             );
@@ -155,9 +160,48 @@ namespace cobra {
                     auto &a = entries[i];
                     auto &b = entries[j];
 
-                    // Check for complementary masks.
-                    if ((a.mask | b.mask) != kMod) { continue; }
+                    // Disjoint masks: handle both full-width complements (`M == kMod`)
+                    // and clean low-bit/sub-word masks (`M != kMod`).
                     if ((a.mask & b.mask) != 0) { continue; }
+                    const uint64_t kUnion = (a.mask | b.mask) & kMod;
+                    if (kUnion != kMod) {
+                        // Same coefficient on disjoint masks: `c*(M1&x) + c*(M2&x) = c*((M1|M2)&x)`.
+                        if (a.coeff == b.coeff) {
+                            auto merged_expr = Expr::BitwiseAnd(Expr::Constant(kUnion), CloneExpr(*basis));
+                            AtomId merged_id =
+                                CreateAtom(ir, std::move(merged_expr), OperatorFamily::kAnd);
+                            a.atom_id  = merged_id;
+                            a.mask     = kUnion;
+                            b.consumed = true;
+                            any_changed = true;
+                            break;
+                        }
+                        // Opposite coefficients on disjoint masks whose union is a contiguous
+                        // low-bit sub-word mask (e.g. 0xFF, 0xFFFF, 0xFFFFFFFF):
+                        // `m*(M1&x) - m*(M2&x) = -m*((x & M) ^ M1) + m*M1`.
+                        const bool clean_submask = kUnion >= 0xFFULL && (kUnion & (kUnion + 1)) == 0;
+                        if (clean_submask && ((a.coeff + b.coeff) & kMod) == 0) {
+                            auto &src =
+                                (std::popcount(a.mask) <= std::popcount(b.mask)) ? a : b;
+                            auto &dst = (&src == &a) ? b : a;
+                            const uint64_t kM = src.coeff;
+                            const uint64_t kC = src.mask;
+                            auto sub_xor = Expr::BitwiseXor(
+                                Expr::Constant(kC),
+                                Expr::BitwiseAnd(Expr::Constant(kUnion), CloneExpr(*basis))
+                            );
+                            AtomId xor_id =
+                                CreateAtom(ir, std::move(sub_xor), OperatorFamily::kXor);
+                            src.coeff    = dst.coeff;
+                            src.atom_id  = xor_id;
+                            src.mask     = kUnion;
+                            dst.consumed = true;
+                            ir.constant  = (ir.constant + (kM * kC)) & kMod;
+                            any_changed  = true;
+                            break;
+                        }
+                        continue;
+                    }
 
                     // XOR recovery: m*(c&x) + (-m)*((~c)&x) = -m*(c^x) + m*c
                     //
@@ -244,8 +288,11 @@ namespace cobra {
             if (!decomp.valid) { continue; }
             if (decomp.basis->kind != Expr::Kind::kVariable) { continue; }
 
+            auto [repr_it, inserted] = basis_repr.emplace(decomp.basis_hash, decomp.basis);
+            if (!inserted && !ExprStructurallyEqual(*repr_it->second, *decomp.basis)) {
+                continue;
+            }
             in_group[i] = true;
-            basis_repr.emplace(decomp.basis_hash, decomp.basis);
             basis_groups[decomp.basis_hash].push_back(
                 { .coeff = term.coeff, .mask = decomp.mask, .atom_id = term.atom_id }
             );

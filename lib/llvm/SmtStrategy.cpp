@@ -51,11 +51,13 @@ namespace cobra {
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <optional>
 #include <pthread.h>
+#include <thread>
 #include <unordered_map>
 
 namespace cobra {
@@ -97,23 +99,27 @@ namespace cobra {
         {};
 
         // A solver run ends early once the other side of a race has answered,
-        // or at `deadline`.
+        // on external cancellation, or at `deadline`.
         class FlagTerminator : public bitwuzla::Terminator
         {
           public:
             explicit FlagTerminator(
                 const std::atomic< bool > &stop,
-                std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
+                std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+                const std::atomic< bool > *external_cancel = nullptr
             )
-                : stop_(stop), deadline_(deadline) {}
+                : stop_(stop), deadline_(deadline), external_cancel_(external_cancel) {}
 
             bool terminate() override {
-                return stop_.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= deadline_;
+                return stop_.load(std::memory_order_relaxed)
+                    || (external_cancel_ != nullptr && external_cancel_->load(std::memory_order_relaxed))
+                    || std::chrono::steady_clock::now() >= deadline_;
             }
 
           private:
             const std::atomic< bool > &stop_;
             std::chrono::steady_clock::time_point deadline_;
+            const std::atomic< bool > *external_cancel_;
         };
 
         // `SMT_QUERY_DUMP=<dir>`: every question asked of the solver goes to
@@ -383,9 +389,9 @@ namespace cobra {
           public:
             Translation(
                 bitwuzla::TermManager &terms, const std::unordered_map< const llvm::Value *, Term > &arguments,
-                ConstantProductEncoding products
+                ConstantProductEncoding products, ConstantProducts *shared_products = nullptr
             )
-                : terms_(terms), values_(arguments), products_(products) {}
+                : terms_(terms), values_(arguments), products_(products), shared_products_(shared_products) {}
 
             // `value` is `term` wherever it is read.
             void Bind(const llvm::Value *value, Term term) { values_.insert_or_assign(value, std::move(term)); }
@@ -434,16 +440,25 @@ namespace cobra {
                         return binary(Kind::BV_SUB);
                     case llvm::Instruction::Mul:
                         // A product by a constant as the shifts it is, or on one product shared
-                        // with the value's products by related constants (cobra/verify/ConstantProduct.h).
+                        // with the value's products by related constants (same odd factor, sparse
+                        // modular ratio, or affine-sparse delta via `ConstantProducts`).
                         for (unsigned side = 0; side < 2 && width <= 64; ++side) {
                             if (const auto *factor = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(side))) {
-                                const uint64_t k = factor->getZExtValue();
-                                const bool related = products_ == ConstantProductEncoding::kRelated
-                                    && HasRelatedProduct(*inst->getOperand(1 - side), *inst, k, width);
-                                if (auto product =
-                                        EncodeConstantProduct(terms_, op(1 - side), k, width, products_, related))
-                                {
-                                    return *product;
+                                const uint64_t k  = factor->getZExtValue();
+                                const Term base   = op(1 - side);
+                                if (shared_products_ != nullptr) {
+                                    shared_products_->Note(base, k, width);
+                                    if (auto product = shared_products_->Encode(terms_, base, k, width, products_)) {
+                                        return *product;
+                                    }
+                                } else {
+                                    const bool related = products_ == ConstantProductEncoding::kRelated
+                                        && HasRelatedProduct(*inst->getOperand(1 - side), *inst, k, width);
+                                    if (auto product =
+                                            EncodeConstantProduct(terms_, base, k, width, products_, related))
+                                    {
+                                        return *product;
+                                    }
                                 }
                             }
                         }
@@ -587,6 +602,9 @@ namespace cobra {
                         return terms_.mk_term(Kind::BV_EXTRACT, { joined }, { 2 * width - 1 - shift, width - shift });
                     }
                     case llvm::Intrinsic::bswap: {
+                        if (width < 16 || width % 8 != 0) {
+                            throw Untranslatable{};
+                        }
                         Term x = arg(0);
                         std::vector< Term > bytes;
                         for (unsigned index = 0; index < width / 8; ++index) {
@@ -614,7 +632,162 @@ namespace cobra {
             bitwuzla::TermManager &terms_;
             std::unordered_map< const llvm::Value *, Term > values_;
             ConstantProductEncoding products_;
+            ConstantProducts *shared_products_ = nullptr;
         };
+
+        // True when at least one wide (>=33-bit) BV_MUL exists in `formula` and every wide
+        // BV_MUL has a constant operand. Disabling Bitwuzla's CEGAR `ABSTRACTION_BV_MUL`
+        // avoids timeout loops on 64-bit constant-multiplier circuits.
+        bool OnlyWideConstantProducts(const Term &formula) {
+            std::unordered_set< uint64_t > seen;
+            std::vector< Term > work{ formula };
+            bool saw_wide_const_mul = false;
+            while (!work.empty()) {
+                Term cur = std::move(work.back());
+                work.pop_back();
+                if (!seen.insert(cur.id()).second) {
+                    continue;
+                }
+                if (cur.kind() == Kind::BV_MUL && cur.sort().is_bv() && cur.sort().bv_size() >= 33
+                    && cur.num_children() == 2)
+                {
+                    if (cur[0].is_value() || cur[1].is_value()) {
+                        saw_wide_const_mul = true;
+                    } else {
+                        return false;
+                    }
+                }
+                for (size_t i = 0; i < cur.num_children(); ++i) {
+                    work.push_back(cur[i]);
+                }
+            }
+            return saw_wide_const_mul;
+        }
+
+        // Sound uninterpreted-product abstraction with low-k-bit congruence: replaces every
+        // shared (occurring >= 2 times in `formula`) >=17-bit BV_MUL with a fresh variable
+        // constrained to agree with the real product on its low `k = min(8, width)` bits.
+        // UNSAT on the abstracted formula is a sound proof of UNSAT on `formula`.
+        bool TryProveByProductAbstraction(
+            bitwuzla::TermManager &terms, const Term &formula, const Z3VerificationSettings &settings,
+            const std::atomic< bool > &stop, std::chrono::steady_clock::time_point deadline
+        ) {
+            using Clock = std::chrono::steady_clock;
+            if ((settings.timeout_ms > 0 && settings.timeout_ms < 50)
+                || stop.load(std::memory_order_relaxed)
+                || (settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed))
+                || Clock::now() >= deadline)
+            {
+                return false;
+            }
+            std::unordered_map< uint64_t, uint32_t > mul_uses;
+            std::unordered_set< uint64_t > visited;
+            std::vector< Term > stack{ formula };
+            while (!stack.empty()) {
+                Term t = std::move(stack.back());
+                stack.pop_back();
+                if (t.kind() == Kind::BV_MUL && t.sort().is_bv() && t.sort().bv_size() >= 17) {
+                    ++mul_uses[t.id()];
+                }
+                if (!visited.insert(t.id()).second) {
+                    continue;
+                }
+                for (const auto &c : t.children()) {
+                    stack.push_back(c);
+                }
+            }
+            bool any_shared_mul = false;
+            for (const auto &[id, count] : mul_uses) {
+                if (count >= 2) {
+                    any_shared_mul = true;
+                    break;
+                }
+            }
+            if (!any_shared_mul) {
+                return false;
+            }
+            std::unordered_map< uint64_t, Term > memo;
+            std::vector< Term > constraints;
+            uint32_t fresh_id = 0;
+            auto abstract_term = [&](auto &self, const Term &t) -> Term {
+                const auto it = memo.find(t.id());
+                if (it != memo.end()) {
+                    return it->second;
+                }
+                const auto children = t.children();
+                std::vector< Term > mapped;
+                mapped.reserve(children.size());
+                bool any_changed = false;
+                for (const auto &c : children) {
+                    Term mc = self(self, c);
+                    if (mc.id() != c.id()) {
+                        any_changed = true;
+                    }
+                    mapped.push_back(std::move(mc));
+                }
+                if (t.kind() == Kind::BV_MUL && t.sort().is_bv() && t.sort().bv_size() >= 17) {
+                    const auto mit = mul_uses.find(t.id());
+                    if (mit != mul_uses.end() && mit->second >= 2) {
+                        const uint32_t w    = static_cast< uint32_t >(t.sort().bv_size());
+                        const uint32_t k    = std::min< uint32_t >(8, w);
+                        Term fresh          = terms.mk_const(t.sort(), "__spabs_" + std::to_string(fresh_id++));
+                        const Term lo_fresh = terms.mk_term(Kind::BV_EXTRACT, { fresh }, { k - 1, 0 });
+                        const Term lo_a     = terms.mk_term(Kind::BV_EXTRACT, { mapped[0] }, { k - 1, 0 });
+                        const Term lo_b     = terms.mk_term(Kind::BV_EXTRACT, { mapped[1] }, { k - 1, 0 });
+                        const Term lo_prod  = terms.mk_term(Kind::BV_MUL, { lo_a, lo_b });
+                        constraints.push_back(terms.mk_term(Kind::EQUAL, { lo_fresh, lo_prod }));
+                        memo.emplace(t.id(), fresh);
+                        return fresh;
+                    }
+                }
+                Term out = t;
+                if (any_changed) {
+                    const auto indices = t.indices();
+                    out = indices.empty() ? terms.mk_term(t.kind(), mapped)
+                                          : terms.mk_term(t.kind(), mapped, indices);
+                }
+                memo.emplace(t.id(), out);
+                return out;
+            };
+            const Term abstracted = abstract_term(abstract_term, formula);
+            if (constraints.empty()) {
+                return false;
+            }
+            const uint64_t abs_budget = settings.timeout_ms > 0
+                ? std::min< uint64_t >(15, std::max< uint64_t >(5, settings.timeout_ms / 20))
+                : 15;
+            const auto abs_until = std::min(deadline, Clock::now() + std::chrono::milliseconds(abs_budget));
+            bitwuzla::Options options;
+            options.set(bitwuzla::Option::PRODUCE_MODELS, false);
+            options.set(bitwuzla::Option::TIME_LIMIT_PER, abs_budget);
+            options.set(bitwuzla::Option::REWRITE_LEVEL, static_cast< uint64_t >(settings.rewrite_level));
+            bitwuzla::Bitwuzla solver(terms, options);
+            FlagTerminator terminator(stop, abs_until, settings.cancel);
+            solver.configure_terminator(&terminator);
+            for (const auto &c : constraints) {
+                solver.assert_formula(c);
+            }
+            solver.assert_formula(abstracted);
+            const auto status = solver.check_sat();
+            solver.configure_terminator(nullptr);
+            return status == bitwuzla::Result::UNSAT;
+        }
+
+        Term TranslateQuestionWithSharedProducts(
+            bitwuzla::TermManager &terms, const std::unordered_map< const llvm::Value *, Term > &arguments,
+            const llvm::Value *returned, ConstantProductEncoding encoding
+        ) {
+            ConstantProducts shared;
+            ConstantProducts *shared_ptr = encoding == ConstantProductEncoding::kRelated ? &shared : nullptr;
+            Translation pass1(terms, arguments, encoding, shared_ptr);
+            Term ret = pass1.Translate(returned);
+            if (shared_ptr != nullptr && shared.Related()) {
+                shared.Share();
+                Translation pass2(terms, arguments, encoding, shared_ptr);
+                ret = pass2.Translate(returned);
+            }
+            return terms.mk_term(Kind::EQUAL, { ret, terms.mk_bv_one(terms.mk_bv_sort(1)) });
+        }
 
         enum class Answer : uint8_t { kEqual, kDiffer, kUnknown, kUntranslatable };
 
@@ -642,10 +815,13 @@ namespace cobra {
 
         // `lhs != rhs` as an LLVM function, optimized when `optimize` says so,
         // and handed to Bitwuzla. `stop` ends the solver run early.
+        // If `on_needs_solver` is supplied, it is invoked only after LLVM lowering
+        // (and optimization) fails to fold the query to a constant and before Bitwuzla
+        // starts, allowing `kRace` to skip spawning a background job on folded queries.
         Answer Check(
             const Expr &lhs, const Expr &rhs, size_t num_vars, uint32_t bitwidth,
             const Z3VerificationSettings &settings, bool optimize, const std::atomic< bool > &stop,
-            bool &timed_out
+            bool &timed_out, const std::function< void() > &on_needs_solver = {}
         ) {
             last_check_folded = false;
             // The budget runs from the asking, not from the solver: building and
@@ -706,6 +882,9 @@ namespace cobra {
                 }
                 return constant->isZero() ? Answer::kEqual : Answer::kDiffer;
             }
+            if (on_needs_solver) {
+                on_needs_solver();
+            }
 
             bitwuzla::TermManager terms;
             std::unordered_map< const llvm::Value *, Term > arguments;
@@ -717,10 +896,7 @@ namespace cobra {
             }
             Term question;
             try {
-                Translation translation(terms, arguments, settings.constant_products);
-                question = terms.mk_term(
-                    Kind::EQUAL, { translation.Translate(returned), terms.mk_bv_one(terms.mk_bv_sort(1)) }
-                );
+                question = TranslateQuestionWithSharedProducts(terms, arguments, returned, settings.constant_products);
             } catch (const Untranslatable &) {
                 return Answer::kUntranslatable;
             }
@@ -728,8 +904,16 @@ namespace cobra {
                 Stats().compiled.fetch_add(1, std::memory_order_relaxed);
             }
 
+            if (TryProveByProductAbstraction(terms, question, settings, stop, deadline)) {
+                return Answer::kEqual;
+            }
+
             const auto ask = [&](const Term &formula, Clock::time_point until) {
                 bitwuzla::Options options;
+                options.set(bitwuzla::Option::PRODUCE_MODELS, false);
+                if (OnlyWideConstantProducts(formula)) {
+                    options.set(bitwuzla::Option::ABSTRACTION_BV_MUL, false);
+                }
                 if (settings.timeout_ms > 0) {
                     const auto left = std::chrono::duration_cast< std::chrono::milliseconds >(until - Clock::now());
                     options.set(
@@ -738,7 +922,7 @@ namespace cobra {
                 }
                 options.set(bitwuzla::Option::REWRITE_LEVEL, static_cast< uint64_t >(settings.rewrite_level));
                 bitwuzla::Bitwuzla solver(terms, options);
-                FlagTerminator terminator(stop, until);
+                FlagTerminator terminator(stop, until, settings.cancel);
                 solver.configure_terminator(&terminator);
                 solver.assert_formula(formula);
                 const auto answer = solver.check_sat();
@@ -756,10 +940,12 @@ namespace cobra {
                 // Asked as it is first (`sweep_head_start_ms`): a counterexample is
                 // found there or not at all.
                 result = ask(question, std::min(deadline, Clock::now() + std::chrono::milliseconds(settings.sweep_head_start_ms)));
+                const bool cancelled = settings.cancel != nullptr
+                    && settings.cancel->load(std::memory_order_relaxed);
                 if (result == bitwuzla::Result::UNKNOWN && !stop.load(std::memory_order_relaxed)
-                    && Clock::now() < deadline)
+                    && !cancelled && Clock::now() < deadline)
                 {
-                    SweepSettings sweep{ .deadline = deadline, .stop = &stop, .rewrite_level = settings.rewrite_level };
+                    SweepSettings sweep{ .deadline = deadline, .stop = &stop, .cancel = settings.cancel, .rewrite_level = settings.rewrite_level };
                     SweepCounters counters;
                     question = SweepFormula(terms, { question }, sweep, &counters).front();
                     swept    = true;
@@ -853,7 +1039,8 @@ namespace cobra {
                 if (const char *count = std::getenv("COBRA_RACE_THREADS")) {
                     return static_cast< unsigned >(std::strtoul(count, nullptr, 10));
                 }
-                return 4;
+                const unsigned hw = std::thread::hardware_concurrency();
+                return hw >= 4 ? std::min< unsigned >(4, std::max< unsigned >(1, hw / 3)) : 1;
             }
 
             explicit RacePool(unsigned threads) : threads_(threads) {
@@ -1001,21 +1188,21 @@ namespace cobra {
         if (settings.strategy == SmtStrategy::kDirect) {
             return Z3VerifyExprs(lhs, rhs, var_names, bitwidth, settings);
         }
-        // Remembered like a direct question is (`Z3VerifyExprs`), and for the
-        // same reason: an unknown asked again can come out differently, so the
-        // first answer is the one every later asker gets - and the one a saved
-        // memo (`SaveUnknownMemo`) carries into a resumed run.
-        auto key = verify_detail::StrategyQueryKey(lhs, rhs, var_names, bitwidth, settings);
-        if (auto cached = verify_detail::Cache().Find(key, settings.unknown_result_mode)) {
+        // Remembered like a direct question is (`Z3VerifyExprs`): definite proofs
+        // hit under the strategy- and timeout-independent `DefiniteExprQueryKey`,
+        // while unknowns stay keyed under `StrategyQueryKey` for saved memos.
+        auto def_key = verify_detail::DefiniteExprQueryKey(lhs, rhs, var_names.size(), bitwidth);
+        auto key     = verify_detail::StrategyQueryKey(lhs, rhs, var_names, bitwidth, settings);
+        if (auto cached = verify_detail::Cache().Find(def_key, key, settings.unknown_result_mode)) {
             return *cached;
         }
-        // A question the solver or the optimizer threw on - out of memory, a
-        // term it does not support - is unanswered, as it would be on a pool
-        // thread, which catches the same; and, being no answer about the
-        // question, it is not remembered.
         try {
+            auto res = AskByStrategy(lhs, rhs, var_names, bitwidth, settings);
+            if (res.unknown && settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed)) {
+                return res;
+            }
             return verify_detail::Cache().Insert(
-                std::move(key), AskByStrategy(lhs, rhs, var_names, bitwidth, settings)
+                std::move(def_key), std::move(key), std::move(res)
             );
         } catch (...) {
             return Result(Answer::kUnknown, /*timed_out=*/false, settings);
@@ -1060,23 +1247,46 @@ namespace cobra {
             return Result(answer, timed_out, settings);
         }
 
-        // kRace: the question as built on a pool thread, the compiled one here.
-        auto job      = std::make_shared< RacePool::Job >();
-        job->lhs      = std::shared_ptr< const Expr >(CloneExpr(lhs));
-        job->rhs      = std::shared_ptr< const Expr >(CloneExpr(rhs));
-        job->num_vars = var_names.size();
-        job->bitwidth = bitwidth;
-        job->settings = settings;
-        if (settings.timeout_ms > 0) {
-            job->deadline = deadline;
+        // kRace: run LLVM lowering + lightweight optimization first (~30 us) before
+        // spawning the background Direct race job. When LLVM folds `lhs != rhs` to a
+        // constant, we avoid both RacePool submission and Bitwuzla instantiation entirely.
+        if (settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed)) {
+            return Result(Answer::kUnknown, /*timed_out=*/false, settings);
         }
-        RacePool::Instance().Submit(job);
-
+        auto job       = std::make_shared< RacePool::Job >();
+        job->state     = RacePool::Job::kWithdrawn;
+        bool submitted = false;
         bool timed_out = false;
-        Answer mine =
-            Check(lhs, rhs, var_names.size(), bitwidth, settings, /*optimize=*/true, job->answered, timed_out);
+        Answer mine    = Check(
+            lhs, rhs, var_names.size(), bitwidth, settings, /*optimize=*/true, job->answered, timed_out,
+            [&] {
+                job->lhs      = std::shared_ptr< const Expr >(CloneExpr(lhs));
+                job->rhs      = std::shared_ptr< const Expr >(CloneExpr(rhs));
+                job->num_vars = var_names.size();
+                job->bitwidth = bitwidth;
+                job->settings = settings;
+                job->state    = RacePool::Job::kQueued;
+                if (settings.timeout_ms > 0) {
+                    job->deadline = deadline;
+                }
+                submitted = true;
+                RacePool::Instance().Submit(job);
+            }
+        );
         if (mine == Answer::kEqual) {
             mine = ConfirmCompiledEqual(lhs, rhs, var_names, bitwidth, remaining(), last_check_folded);
+        }
+
+        if (!submitted) {
+            if (Definite(mine)) {
+                Stats().race_compiled_won.fetch_add(1, std::memory_order_relaxed);
+                return Result(mine, timed_out, settings);
+            }
+            if (mine == Answer::kUntranslatable) {
+                Stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+                return Z3VerifyExprs(lhs, rhs, var_names, bitwidth, remaining());
+            }
+            return Result(Answer::kUnknown, timed_out, settings);
         }
 
         std::unique_lock< std::mutex > lock(job->mutex);
@@ -1173,9 +1383,21 @@ namespace cobra {
                 } else if (llvm::isa< llvm::SelectInst >(inst)) {
                     result = builder.CreateSelect(operands[0], operands[1], operands[2]);
                 } else if (llvm::isa< llvm::FreezeInst >(inst)) {
-                    result = operands[0];
+                    // Stripping `freeze` exposes poison to LLVM passes and models
+                    // `freeze(poison)` as a fixed value rather than an arbitrary bitvector.
+                    throw Untranslatable{};
                 } else if (const auto *intrinsic = llvm::dyn_cast< llvm::IntrinsicInst >(inst)) {
-                    result = builder.CreateIntrinsic(intrinsic->getIntrinsicID(), { type }, operands);
+                    const auto id = intrinsic->getIntrinsicID();
+                    if ((id == llvm::Intrinsic::abs || id == llvm::Intrinsic::ctlz
+                         || id == llvm::Intrinsic::cttz)
+                        && intrinsic->arg_size() >= 2)
+                    {
+                        const auto *poison_flag = llvm::dyn_cast< llvm::ConstantInt >(intrinsic->getArgOperand(1));
+                        if (poison_flag == nullptr || !poison_flag->isZero()) {
+                            throw Untranslatable{};
+                        }
+                    }
+                    result = builder.CreateIntrinsic(id, { type }, operands);
                 } else {
                     throw Untranslatable{};
                 }
@@ -1283,15 +1505,21 @@ namespace cobra {
         }
         Term question;
         try {
-            Translation translation(terms, arguments, settings.constant_products);
-            question = terms.mk_term(Kind::EQUAL, { translation.Translate(returned), terms.mk_bv_one(terms.mk_bv_sort(1)) });
+            question = TranslateQuestionWithSharedProducts(terms, arguments, returned, settings.constant_products);
         } catch (const Untranslatable &) {
             return Result(Answer::kUntranslatable, false, settings);
         }
 
         const std::atomic< bool > never{ false };
+        if (TryProveByProductAbstraction(terms, question, settings, never, deadline)) {
+            return Result(Answer::kEqual, false, settings);
+        }
         const auto ask = [&](const Term &formula, Clock::time_point until) {
             bitwuzla::Options options;
+            options.set(bitwuzla::Option::PRODUCE_MODELS, false);
+            if (OnlyWideConstantProducts(formula)) {
+                options.set(bitwuzla::Option::ABSTRACTION_BV_MUL, false);
+            }
             if (settings.timeout_ms > 0) {
                 const auto left = std::chrono::duration_cast< std::chrono::milliseconds >(until - Clock::now());
                 options.set(
@@ -1300,7 +1528,7 @@ namespace cobra {
             }
             options.set(bitwuzla::Option::REWRITE_LEVEL, static_cast< uint64_t >(settings.rewrite_level));
             bitwuzla::Bitwuzla solver(terms, options);
-            FlagTerminator terminator(never, until);
+            FlagTerminator terminator(never, until, settings.cancel);
             solver.configure_terminator(&terminator);
             solver.assert_formula(formula);
             const auto answered = solver.check_sat();

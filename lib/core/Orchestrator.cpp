@@ -5,6 +5,7 @@
 #include "SimplifierInternal.h"
 #include "cobra/core/AuxVarEliminator.h"
 #include "cobra/core/BitWidth.h"
+#include "cobra/core/Classifier.h"
 #include "cobra/core/DynamicMask.h"
 #include "cobra/core/ExprCost.h"
 #include "cobra/core/ExprUtils.h"
@@ -250,8 +251,23 @@ namespace cobra {
             if (kind == StateKind::kCandidateExpr || kind == StateKind::kCompetitionResolved) {
                 return 0;
             }
-            // kSignatureCoeffState is non-candidate work
-            return 1;
+            // Prioritize the fast Semilinear pipeline over the 2^N Signature
+            // pipeline so semilinear expressions solve directly without first
+            // fanning out into signature + decomposition passes.
+            if (kind == StateKind::kSemilinearNormalizedIr
+                || kind == StateKind::kSemilinearCheckedIr
+                || kind == StateKind::kSemilinearRewrittenIr)
+            {
+                return 1;
+            }
+            if (std::holds_alternative< AstPayload >(item.payload)
+                && item.features.provenance == Provenance::kOriginal
+                && item.features.classification
+                && item.features.classification->semantic == SemanticClass::kSemilinear)
+            {
+                return 1;
+            }
+            return 2;
         }
 
         // Sub-band within band 0: kCandidateExpr = 0, kCompetitionResolved = 1.
@@ -902,9 +918,10 @@ namespace cobra {
         // Seed the worklist for the with-AST path.
         Result< std::optional< OrchestratorResult > >
         SeedWithAst(const Expr &input_expr, OrchestratorContext &ctx, Worklist &worklist) {
-            // Create initial AST item, pre-simplifying small subexpressions
-            // via pattern-table lookup. This peels off MBA obfuscation layers
-            // (e.g., (X+Y+1)+(~X|~Y) → X|Y) before classification.
+            // Create initial AST item, folding constant bitwise subtrees and
+            // pre-simplifying small subexpressions via pattern-table lookup.
+            // This peels off MBA obfuscation layers (e.g., (X+Y+1)+(~X|~Y) -> X|Y)
+            // before classification.
             auto rewritten_ast = SimplifyPatternSubtrees(CloneExpr(input_expr), ctx.bitwidth);
             WorkItem seed;
             seed.payload = AstPayload{
@@ -1400,6 +1417,12 @@ namespace cobra {
         const std::vector< uint64_t > &sig, const std::vector< std::string > &vars,
         const Expr *input_expr, const Options &opts
     ) {
+        if (opts.bitwidth == 0 || opts.bitwidth > 64) {
+            return Err< SimplifyOutcome >(
+                CobraError::kInvalidArgument,
+                "bitwidth must be in [1, 64]; got " + std::to_string(opts.bitwidth)
+            );
+        }
         std::optional< ProbeConstantsScope > probes;
         if (input_expr != nullptr) { probes.emplace(*input_expr); }
         // The search is given the expression with its low-bit masks read in
@@ -1412,7 +1435,17 @@ namespace cobra {
             normalized   = NormalizeLowBitMasks(*input_expr, opts.bitwidth, changed);
             if (!changed) { normalized.reset(); }
         }
-        auto result = SimplifyUnchecked(sig, vars, normalized ? normalized.get() : input_expr, opts);
+        // Build the compiled evaluator once when the caller gave an input AST
+        // without an explicit evaluator so both `SimplifyUnchecked` and the final
+        // `AgreesWithInput` check reuse the exact same compiled program.
+        Options shared_opts = opts;
+        if (input_expr != nullptr && !shared_opts.evaluator) {
+            shared_opts.evaluator = Evaluator::FromExpr(*input_expr, opts.bitwidth);
+        }
+        auto result = SimplifyUnchecked(
+            sig, vars, normalized ? normalized.get() : input_expr,
+            normalized ? opts : shared_opts
+        );
         if (!result.has_value() || result.value().kind != SimplifyOutcome::Kind::kSimplified
             || result.value().expr == nullptr)
         {
@@ -1438,7 +1471,7 @@ namespace cobra {
         if (foreign || VariableBound(*outcome.expr) > names.size()) {
             return refuse("the result reads a variable that is not an input");
         }
-        if (!AgreesWithInput(outcome, vars, input_expr, opts)) {
+        if (!AgreesWithInput(outcome, vars, input_expr, shared_opts)) {
             return refuse("the result disagrees with the input");
         }
         if (input_expr != nullptr && outcome.verified && ContainsComparison(*input_expr)) {
@@ -1599,12 +1632,22 @@ namespace cobra {
             .input_sig     = sig,
         };
 
+        // Open a probe baseline scope bound directly to `context.evaluator` so
+        // repeated FullWidthCheckEval calls across techniques reuse baseline
+        // adversarial/pre-probe evaluations.
+        std::optional< FullWidthProbeScope > probe_scope;
+        if (context.evaluator.has_value()) {
+            probe_scope.emplace(
+                *context.evaluator, static_cast< uint32_t >(vars.size()), opts.bitwidth
+            );
+        }
+
         Worklist worklist;
         OrchestratorTelemetry telemetry;
 
         // Cost of the raw input, computed once and reused by every return path
-        // (the blow-up gate in ToSimplifyOutcome and the XOR exhaustion
-        // fallback). Absent when there is no input AST (sig-only path).
+        // (the blow-up gate in ToSimplifyOutcome and the exhaustion fallbacks).
+        // Absent when there is no input AST (sig-only path).
         const std::optional< ExprCost > input_cost = input_expr
             ? std::optional< ExprCost >(ComputeCost(*input_expr).cost)
             : std::nullopt;
@@ -1848,7 +1891,7 @@ namespace cobra {
                      || *pass_id == PassId::kLiftArithmeticAtoms)
                     && !pr.next.empty())
                 {
-                    policy.max_expansions += policy.max_expansions / 2;
+                    policy.max_expansions += std::min< uint32_t >(policy.max_expansions / 4, 64U);
                 }
                 for (auto &next : pr.next) {
                     next.depth = item.depth + 1;

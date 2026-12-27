@@ -280,9 +280,13 @@ namespace cobra {
 
             std::unordered_set< uint32_t > mono_set(monomials.begin(), monomials.end());
 
-            // Collect individual variable bits
+            // Collect individual variable bits that actually appear as degree-1
+            // monomials: any complete OR family over a variable subset S must
+            // contain every singleton {v} for v in S.
             uint32_t all_vars = 0;
-            for (const uint32_t m : monomials) { all_vars |= m; }
+            for (const uint32_t m : monomials) {
+                if (std::has_single_bit(m)) { all_vars |= m; }
+            }
 
             std::vector< uint32_t > var_bits;
             uint32_t tmp = all_vars;
@@ -292,7 +296,7 @@ namespace cobra {
             }
 
             const int kNv = static_cast< int >(var_bits.size());
-            if (kNv < 2) { return std::nullopt; }
+            if (kNv < 2 || kNv > 8) { return std::nullopt; }
 
             std::optional< PartialOrCandidate > best;
             uint32_t best_saving = 0;

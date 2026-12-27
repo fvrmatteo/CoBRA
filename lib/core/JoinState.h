@@ -70,12 +70,12 @@ namespace cobra {
         absl::flat_hash_map< JoinId, JoinState > &joins, JoinId &next_id, JoinState state
     );
 
-    // Walk the AST, replacing the first node whose hash matches
-    // target_hash with the replacement. Returns the rebuilt AST.
+    // Walk the AST, replacing the first node whose hash (and optional structural
+    // target) matches target_hash with the replacement. Returns the rebuilt AST.
     // The replacement is consumed on match; left intact otherwise.
     std::unique_ptr< Expr > ReplaceByHash(
         std::unique_ptr< Expr > root, size_t target_hash, std::unique_ptr< Expr > &replacement,
-        bool &replaced
+        bool &replaced, const Expr *target_expr = nullptr
     );
 
 } // namespace cobra

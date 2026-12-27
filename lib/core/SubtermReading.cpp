@@ -1,6 +1,7 @@
 #include "cobra/core/SubtermReading.h"
 
 #include "cobra/core/BitWidth.h"
+#include "cobra/core/CompiledExpr.h"
 #include "cobra/core/ExprCost.h"
 #include "cobra/core/ExprUtils.h"
 #include "cobra/core/SignatureChecker.h"
@@ -21,14 +22,6 @@ namespace cobra {
         constexpr size_t kMaxSubterms = 64;
         constexpr size_t kMaxPairedSubterms = 24;
         constexpr size_t kProbes = 64;
-
-        size_t NodeCount(const Expr &expr) {
-            size_t count = 1;
-            for (const auto &child : expr.children) {
-                count += NodeCount(*child);
-            }
-            return count;
-        }
 
         // Whether `expr` is an arithmetic atom or a masked/known-bits leaf or arithmetic
         // subterm (`x & M`, `x | M`, `(x & M) * C`). Including masked leaves/subterms lets
@@ -60,62 +53,195 @@ namespace cobra {
             }
         }
 
-        // The distinct arithmetic subterms of `expr` other than itself, largest first.
+        // Single bottom-up O(N) pass collecting distinct subterms with exact sizes
+        // and structural hashes (avoiding O(N^2) recursive NodeCount + std::hash<Expr>).
         std::vector< const Expr * > CollectSubterms(const Expr &root) {
-            std::vector< const Expr * > found;
+            struct SubtermInfo
+            {
+                const Expr *node;
+                size_t size;
+            };
+            std::vector< SubtermInfo > sized;
             std::unordered_map< size_t, std::vector< const Expr * > > by_hash;
-            std::vector< const Expr * > work{ &root };
-            while (!work.empty()) {
-                const Expr *node = work.back();
-                work.pop_back();
-                for (const auto &child : node->children) {
-                    work.push_back(child.get());
+            const auto walk = [&](auto &&self, const Expr &node) -> std::pair< size_t, size_t > {
+                size_t sz = 1;
+                size_t h  = static_cast< size_t >(node.kind) * 0x9E3779B97F4A7C15ULL;
+                if (node.kind == Expr::Kind::kConstant || node.kind == Expr::Kind::kShr) {
+                    h ^= static_cast< size_t >(node.constant_val) + 0x9E3779B97F4A7C15ULL
+                        + (h << 6) + (h >> 2);
+                } else if (node.kind == Expr::Kind::kVariable) {
+                    h ^= static_cast< size_t >(node.var_index) + 0x9E3779B97F4A7C15ULL
+                        + (h << 6) + (h >> 2);
                 }
-                if (node == &root || !IsSubtermCandidate(*node)) {
-                    continue;
+                for (const auto &child : node.children) {
+                    const auto [csz, ch] = self(self, *child);
+                    sz += csz;
+                    h ^= ch + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
                 }
-                auto &bucket = by_hash[std::hash< Expr >{}(*node)];
-                if (std::any_of(bucket.begin(), bucket.end(), [&](const Expr *seen) {
-                        return ExprStructurallyEqual(*seen, *node);
-                    }))
-                {
-                    continue;
+                if (&node != &root && IsSubtermCandidate(node)) {
+                    auto &bucket = by_hash[h];
+                    if (std::none_of(bucket.begin(), bucket.end(), [&](const Expr *seen) {
+                            return ExprStructurallyEqual(*seen, node);
+                        }))
+                    {
+                        bucket.push_back(&node);
+                        sized.push_back({ &node, sz });
+                    }
                 }
-                bucket.push_back(node);
-                found.push_back(node);
-            }
-            std::stable_sort(found.begin(), found.end(), [](const Expr *lhs, const Expr *rhs) {
-                return NodeCount(*lhs) > NodeCount(*rhs);
+                return { sz, h };
+            };
+            walk(walk, root);
+            std::stable_sort(sized.begin(), sized.end(), [](const auto &lhs, const auto &rhs) {
+                return lhs.size > rhs.size;
             });
-            if (found.size() > kMaxSubterms) {
-                found.resize(kMaxSubterms);
+            std::vector< const Expr * > found;
+            const size_t limit = std::min(sized.size(), kMaxSubterms);
+            found.reserve(limit);
+            for (size_t i = 0; i < limit; ++i) {
+                found.push_back(sized[i].node);
             }
             return found;
         }
 
-        // For each bit and each combination of the subterms' bits seen there, the root's bit:
-        // -1 unseen, otherwise 0 or 1. Null when a combination is seen with both.
-        std::optional< std::vector< std::array< int8_t, 4 > > > BitTables(
-            const std::vector< uint64_t > &roots, const std::vector< std::vector< uint64_t > > &values,
-            const std::vector< size_t > &subterms, uint32_t bitwidth
+        // Word-parallel 64-bit unary truth-table extraction: checks all `bitwidth`
+        // bits simultaneously in 6 bitwise ops per probe instead of a 64-step inner loop.
+        struct UnaryBitTable
+        {
+            uint64_t kept    = 0;
+            uint64_t flipped = 0;
+        };
+
+        std::optional< UnaryBitTable > BitTableUnary(
+            const std::vector< uint64_t > &roots, const std::vector< uint64_t > &vals, uint64_t mask
         ) {
-            std::vector< std::array< int8_t, 4 > > tables(bitwidth, { -1, -1, -1, -1 });
+            uint64_t s0_0 = 0, s0_1 = 0, s1_0 = 0, s1_1 = 0;
             for (size_t probe = 0; probe < roots.size(); ++probe) {
-                for (uint32_t bit = 0; bit < bitwidth; ++bit) {
-                    unsigned combination = 0;
-                    for (size_t index = 0; index < subterms.size(); ++index) {
-                        combination |= ((values[subterms[index]][probe] >> bit) & 1) << index;
-                    }
-                    const auto value = static_cast< int8_t >((roots[probe] >> bit) & 1);
-                    auto &entry      = tables[bit][combination];
-                    if (entry == -1) {
-                        entry = value;
-                    } else if (entry != value) {
-                        return std::nullopt;
-                    }
+                const uint64_t r  = roots[probe];
+                const uint64_t a  = vals[probe];
+                const uint64_t na = ~a;
+                const uint64_t nr = ~r;
+                s0_0 |= na & nr;
+                s0_1 |= na & r;
+                s1_0 |= a & nr;
+                s1_1 |= a & r;
+                if (((s0_0 & s0_1) | (s1_0 & s1_1)) & mask) {
+                    return std::nullopt;
                 }
             }
-            return tables;
+            const uint64_t seen0 = s0_0 | s0_1;
+            const uint64_t seen1 = s1_0 | s1_1;
+            // Exact identity / bitwise-NOT match on every probe: NEVER clamp bits whose
+            // single observed value happened to be constant across the 64 random probes
+            // into spurious `& kept ^ flipped` masks (which are both larger and false on
+            // rare edge inputs where the high bit flips).
+            if (((s0_1 | s1_0) & mask) == 0) {
+                return UnaryBitTable{ .kept = mask, .flipped = 0 };
+            }
+            if (((s0_0 | s1_1) & mask) == 0) {
+                return UnaryBitTable{ .kept = mask, .flipped = mask };
+            }
+            // A bit varies with `a` iff both a=0 and a=1 were seen with opposite root bits.
+            const uint64_t varies = ((s0_0 & s1_1) | (s0_1 & s1_0)) & mask;
+            // Bits where only one value of `a` was observed across the probes: if every
+            // observed probe agreed with pass-through (`r == a`), keep `a`'s bit rather than
+            // hallucinating a constant bit mask on sparse high bits.
+            const uint64_t unobs = (~(seen0 & seen1)) & (seen0 | seen1) & mask;
+            const uint64_t unobs_passthrough = unobs & (~(s0_1 | s1_0)) & mask;
+            const uint64_t kept = (varies | unobs_passthrough) & mask;
+            const uint64_t const_one = (s0_1 | s1_1) & (~kept) & (seen0 | seen1) & mask;
+            const uint64_t flipped = ((s0_1 & varies) | const_one) & mask;
+            return UnaryBitTable{ .kept = kept, .flipped = flipped };
+        }
+
+        // Word-parallel 64-bit binary truth-table extraction for two subterms.
+        // Also detects when a single uniform 2-variable Boolean operation fits every
+        // observed bit position (avoiding hallucinated high-bit constant masks on sparse bits).
+        struct BinaryBitTable
+        {
+            std::array< uint64_t, 4 > sets{};
+            std::optional< uint8_t > uniform_tt;
+        };
+
+        std::optional< BinaryBitTable > BitTableBinary(
+            const std::vector< uint64_t > &roots, const std::vector< uint64_t > &va,
+            const std::vector< uint64_t > &vb, uint64_t mask
+        ) {
+            uint64_t c00_0 = 0, c00_1 = 0;
+            uint64_t c10_0 = 0, c10_1 = 0;
+            uint64_t c01_0 = 0, c01_1 = 0;
+            uint64_t c11_0 = 0, c11_1 = 0;
+            for (size_t probe = 0; probe < roots.size(); ++probe) {
+                const uint64_t r  = roots[probe];
+                const uint64_t nr = ~r;
+                const uint64_t a  = va[probe];
+                const uint64_t na = ~a;
+                const uint64_t b  = vb[probe];
+                const uint64_t nb = ~b;
+                const uint64_t m00 = na & nb;
+                const uint64_t m10 = a & nb;
+                const uint64_t m01 = na & b;
+                const uint64_t m11 = a & b;
+                c00_0 |= m00 & nr;
+                c00_1 |= m00 & r;
+                c10_0 |= m10 & nr;
+                c10_1 |= m10 & r;
+                c01_0 |= m01 & nr;
+                c01_1 |= m01 & r;
+                c11_0 |= m11 & nr;
+                c11_1 |= m11 & r;
+                if (((c00_0 & c00_1) | (c10_0 & c10_1) | (c01_0 & c01_1) | (c11_0 & c11_1)) & mask) {
+                    return std::nullopt;
+                }
+            }
+            BinaryBitTable out;
+            out.sets = { c00_1 & mask, c10_1 & mask, c01_1 & mask, c11_1 & mask };
+            // Prefer the simplest uniform 2-variable Boolean op that matches every probe bit.
+            static constexpr uint8_t kUniformOrder[] = {
+                0x8, // a & b
+                0xE, // a | b
+                0x6, // a ^ b
+                0x2, // a & ~b
+                0x4, // ~a & b
+                0x9, // ~(a ^ b)
+                0x7, // ~(a & b)
+                0x1, // ~(a | b)
+                0xB, // a | ~b
+                0xD, // ~a | b
+            };
+            const uint64_t z0[4] = { c00_0 & mask, c10_0 & mask, c01_0 & mask, c11_0 & mask };
+            const uint64_t o1[4] = { c00_1 & mask, c10_1 & mask, c01_1 & mask, c11_1 & mask };
+            for (const uint8_t tt : kUniformOrder) {
+                bool ok = true;
+                for (unsigned row = 0; row < 4; ++row) {
+                    if (((tt >> row) & 1u) != 0 ? (z0[row] != 0) : (o1[row] != 0)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    out.uniform_tt = tt;
+                    break;
+                }
+            }
+            return out;
+        }
+
+        std::unique_ptr< Expr > BuildUniformBinary(uint8_t tt, const Expr &a_expr, const Expr &b_expr) {
+            auto a = CloneExpr(a_expr);
+            auto b = CloneExpr(b_expr);
+            switch (tt) {
+                case 0x8: return Expr::BitwiseAnd(std::move(a), std::move(b));
+                case 0xE: return Expr::BitwiseOr(std::move(a), std::move(b));
+                case 0x6: return Expr::BitwiseXor(std::move(a), std::move(b));
+                case 0x2: return Expr::BitwiseAnd(std::move(a), Expr::BitwiseNot(std::move(b)));
+                case 0x4: return Expr::BitwiseAnd(Expr::BitwiseNot(std::move(a)), std::move(b));
+                case 0x9: return Expr::BitwiseNot(Expr::BitwiseXor(std::move(a), std::move(b)));
+                case 0x7: return Expr::BitwiseNot(Expr::BitwiseAnd(std::move(a), std::move(b)));
+                case 0x1: return Expr::BitwiseNot(Expr::BitwiseOr(std::move(a), std::move(b)));
+                case 0xB: return Expr::BitwiseOr(std::move(a), Expr::BitwiseNot(std::move(b)));
+                case 0xD: return Expr::BitwiseOr(Expr::BitwiseNot(std::move(a)), std::move(b));
+                default:  return nullptr;
+            }
         }
 
     } // namespace
@@ -125,6 +251,17 @@ namespace cobra {
     ) {
         const uint64_t mask = Bitmask(bitwidth);
         const auto subterms = CollectSubterms(expr);
+
+        // Compile root and subterms once for fast probe evaluation.
+        const auto compiled_root = CompileExpr(expr, bitwidth);
+        std::vector< CompiledExpr > compiled_subterms;
+        compiled_subterms.reserve(subterms.size());
+        size_t max_stack = compiled_root.stack_size;
+        for (const Expr *sub : subterms) {
+            compiled_subterms.push_back(CompileExpr(*sub, bitwidth));
+            max_stack = std::max(max_stack, compiled_subterms.back().stack_size);
+        }
+        std::vector< uint64_t > stack(max_stack);
 
         // The same inputs for the root and every subterm: boundary values first, then words.
         std::mt19937_64 random(0xC0B5A11ULL ^ std::hash< Expr >{}(expr));
@@ -137,9 +274,9 @@ namespace cobra {
             for (auto &input : inputs) {
                 input = (probe < 24 ? kBoundary[random() % 7] : random()) & mask;
             }
-            roots[probe] = EvalExpr(expr, inputs, bitwidth);
+            roots[probe] = EvalCompiledExpr(compiled_root, inputs, stack);
             for (size_t index = 0; index < subterms.size(); ++index) {
-                values[index][probe] = EvalExpr(*subterms[index], inputs, bitwidth);
+                values[index][probe] = EvalCompiledExpr(compiled_subterms[index], inputs, stack);
             }
         }
 
@@ -158,29 +295,16 @@ namespace cobra {
 
         // One subterm: every bit a constant, the subterm's bit or its complement.
         for (size_t index = 0; index < subterms.size(); ++index) {
-            const auto tables = BitTables(roots, values, { index }, bitwidth);
-            if (!tables) {
+            const auto table = BitTableUnary(roots, values[index], mask);
+            if (!table) {
                 continue;
             }
-            uint64_t kept = 0;
-            uint64_t flipped = 0;
-            for (uint32_t bit = 0; bit < bitwidth; ++bit) {
-                const auto at_zero = (*tables)[bit][0];
-                const auto at_one  = (*tables)[bit][1];
-                if (at_zero != -1 && at_one != -1 && at_zero != at_one) {
-                    kept |= uint64_t{ 1 } << bit;
-                    flipped |= static_cast< uint64_t >(at_zero) << bit;
-                } else {
-                    // The bit does not vary with the subterm on any input seen: a constant.
-                    flipped |= static_cast< uint64_t >(std::max(at_zero, at_one) == 1) << bit;
-                }
-            }
             auto answer = CloneExpr(*subterms[index]);
-            if (kept != mask) {
-                answer = Expr::BitwiseAnd(std::move(answer), Expr::Constant(kept));
+            if (table->kept != mask) {
+                answer = Expr::BitwiseAnd(std::move(answer), Expr::Constant(table->kept));
             }
-            if (flipped != 0) {
-                answer = Expr::BitwiseXor(std::move(answer), Expr::Constant(flipped));
+            if (table->flipped != 0) {
+                answer = Expr::BitwiseXor(std::move(answer), Expr::Constant(table->flipped));
             }
             consider(std::move(answer));
         }
@@ -193,18 +317,17 @@ namespace cobra {
         const size_t paired = std::min(subterms.size(), kMaxPairedSubterms);
         for (size_t first = 0; first < paired; ++first) {
             for (size_t second = first + 1; second < paired; ++second) {
-                const auto tables = BitTables(roots, values, { first, second }, bitwidth);
-                if (!tables) {
+                const auto table_opt = BitTableBinary(roots, values[first], values[second], mask);
+                if (!table_opt) {
                     continue;
                 }
-                std::array< uint64_t, 4 > sets{};
-                for (uint32_t bit = 0; bit < bitwidth; ++bit) {
-                    for (unsigned combination = 0; combination < 4; ++combination) {
-                        if ((*tables)[bit][combination] == 1) {
-                            sets[combination] |= uint64_t{ 1 } << bit;
-                        }
+                if (table_opt->uniform_tt) {
+                    if (auto direct = BuildUniformBinary(*table_opt->uniform_tt, *subterms[first], *subterms[second])) {
+                        consider(std::move(direct));
+                        continue;
                     }
                 }
+                const auto &sets = table_opt->sets;
                 // Over two fresh variables: 0 is the first subterm, 1 the second.
                 std::unique_ptr< Expr > function;
                 for (unsigned combination = 0; combination < 4; ++combination) {

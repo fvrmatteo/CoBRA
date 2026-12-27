@@ -376,15 +376,18 @@ TEST(GAMBADataset, QSynthEA) {
     // wrong answers are no longer given, the search goes on past them and finds
     // right ones for most, and most of the stand-in results are caught there
     // too, before the guard.
-    EXPECT_EQ(stats.simplified, 453);
-    EXPECT_EQ(stats.unsupported, 47);
+    // Then +3 once BitwiseDecompose/HybridDecompose carry exact child evaluators
+    // (B13), lifted competition groups propagate parent handles (B14), and
+    // Classifier preserves degree tracking across Add (B18).
+    EXPECT_EQ(stats.simplified, 456);
+    EXPECT_EQ(stats.unsupported, 44);
     EXPECT_EQ(stats.failed_simplify, 0);
 
     // Every unsupported result carries a structured reason code.
     EXPECT_EQ(stats.has_structured_reason, stats.unsupported);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kVerifyFailed], 9);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kGuardFailed], 6);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kSearchExhausted], 31);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kVerifyFailed], 4);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kGuardFailed], 5);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kSearchExhausted], 34);
 
     // Decomposition cause frames propagated into cause_chain.
     // MixedRewrite unsupported outcomes should carry delegated

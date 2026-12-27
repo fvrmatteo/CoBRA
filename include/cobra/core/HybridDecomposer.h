@@ -21,11 +21,11 @@ namespace cobra {
     // and invertible operators. Returns candidates sorted by
     // active_count ascending.
     std::vector< HybridExtractionCandidate >
-    EnumerateHybridCandidates(const std::vector< uint64_t > &sig, uint32_t num_vars);
+    EnumerateHybridCandidates(const std::vector< uint64_t > &sig, uint32_t num_vars, uint32_t bitwidth = 64);
 
     // Build the residual signature: r_sig[i] = sig[i] OP^{-1} bit_k(i)
     std::vector< uint64_t >
-    BuildResidualSig(const std::vector< uint64_t > &sig, uint32_t k, ExtractOp op);
+    BuildResidualSig(const std::vector< uint64_t > &sig, uint32_t k, ExtractOp op, uint32_t bitwidth = 64);
 
     // Compose the final expression: f = xi OP r_expr
     std::unique_ptr< Expr >

@@ -24,6 +24,7 @@
 
 #include <bitwuzla/cpp/bitwuzla.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <optional>
@@ -33,58 +34,76 @@
 
 namespace cobra {
 
-    // `x * c` at `width` bits (at most 64) as the signed sum of shifts of `x` the
-    // non-adjacent form of `c` names, when it has fewer terms than `c` has set bits.
+    // Build `x << shift` at `width` bits using `BV_CONCAT`/`BV_EXTRACT` when `0 < shift < width`
+    // so constant shifts stay zero-cost bit-wiring in Bitwuzla.
+    inline bitwuzla::Term ConstShiftLeft(
+        bitwuzla::TermManager &tm, const bitwuzla::Term &x, uint32_t shift, uint32_t width
+    ) {
+        if (shift == 0) {
+            return x;
+        }
+        if (shift >= width) {
+            return tm.mk_bv_zero(tm.mk_bv_sort(width));
+        }
+        const auto high = tm.mk_term(bitwuzla::Kind::BV_EXTRACT, { x }, { width - shift - 1, 0 });
+        const auto low  = tm.mk_bv_zero(tm.mk_bv_sort(shift));
+        return tm.mk_term(bitwuzla::Kind::BV_CONCAT, { high, low });
+    }
+
+    // Balanced binary adder tree over signed NAF terms `sum_i digit_i * (x << pos_i)`.
+    inline bitwuzla::Term BalancedNafSum(
+        bitwuzla::TermManager &tm, const bitwuzla::Term &x,
+        const std::vector< std::pair< uint32_t, int > > &digits, uint32_t width
+    ) {
+        const auto sort = tm.mk_bv_sort(width);
+        if (digits.empty()) {
+            return tm.mk_bv_zero(sort);
+        }
+        std::vector< bitwuzla::Term > terms;
+        terms.reserve(digits.size());
+        for (const auto &[position, digit] : digits) {
+            bitwuzla::Term t = ConstShiftLeft(tm, x, position, width);
+            if (digit < 0) {
+                t = tm.mk_term(bitwuzla::Kind::BV_NEG, { t });
+            }
+            terms.push_back(std::move(t));
+        }
+        while (terms.size() > 1) {
+            std::vector< bitwuzla::Term > next;
+            next.reserve((terms.size() + 1) / 2);
+            for (size_t i = 0; i < terms.size(); i += 2) {
+                if (i + 1 < terms.size()) {
+                    next.push_back(tm.mk_term(bitwuzla::Kind::BV_ADD, { terms[i], terms[i + 1] }));
+                } else {
+                    next.push_back(std::move(terms[i]));
+                }
+            }
+            terms = std::move(next);
+        }
+        return terms.front();
+    }
+
+    // `x * c` at `width` bits (at most 64) as a balanced signed sum of shifts of `x`
+    // only when the NAF is genuinely sparse (`<= 6` terms or `<= popcount(c)/3`);
+    // dense random odd multipliers stay `BV_MUL` so Bitwuzla's carry-save multiplier
+    // and rewriter are not degraded into a 20-deep shift/add chain.
     inline std::optional< bitwuzla::Term > ConstantProduct(
         bitwuzla::TermManager &tm, const bitwuzla::Term &x, uint64_t c, uint32_t width
     ) {
         if (width == 0 || width > 64) {
             return std::nullopt;
         }
-        const uint64_t mask = width == 64 ? ~uint64_t{ 0 } : ((uint64_t{ 1 } << width) - 1);
-        c &= mask;
-        // The digits of the non-adjacent form, low first: `k` odd takes the digit that
-        // leaves `k - d` divisible by four. A digit at `width` or above is a multiple of
-        // `2^width`, which is zero.
-        std::vector< std::pair< uint32_t, int > > digits;
-        unsigned __int128 k = c;
-        for (uint32_t position = 0; k != 0 && position < width; ++position, k >>= 1) {
-            if ((k & 1) == 0) {
-                continue;
-            }
-            const int digit = (k & 3) == 1 ? 1 : -1;
-            digits.emplace_back(position, digit);
-            if (digit == 1) {
-                k -= 1;
-            } else {
-                k += 1;
-            }
-        }
-        if (digits.size() >= static_cast< size_t >(std::popcount(c))) {
+        c &= ProductMask(width);
+        const auto digits = NafDigits(c, width);
+        const auto ones   = static_cast< size_t >(std::popcount(c));
+        if (digits.size() >= ones || (digits.size() > 6 && digits.size() * 3 > ones)) {
             return std::nullopt;
         }
-        const auto sort = tm.mk_bv_sort(width);
-        std::optional< bitwuzla::Term > sum;
-        for (const auto &[position, digit] : digits) {
-            const bitwuzla::Term shifted = position == 0
-                ? x
-                : tm.mk_term(bitwuzla::Kind::BV_SHL, { x, tm.mk_bv_value_uint64(sort, position) });
-            if (!sum) {
-                sum = digit == 1 ? shifted : tm.mk_term(bitwuzla::Kind::BV_NEG, { shifted });
-            } else {
-                sum = tm.mk_term(digit == 1 ? bitwuzla::Kind::BV_ADD : bitwuzla::Kind::BV_SUB, { *sum, shifted });
-            }
-        }
-        return sum.value_or(tm.mk_bv_zero(sort));
+        return BalancedNafSum(tm, x, digits, width);
     }
 
     // `x * c` built on the product by its odd factor, `±((x * odd) << shift)`, the
-    // product by `odd` written as `ConstantProduct` writes it. Bitwuzla shares
-    // equal terms, so the products of `x` by `c`, `-c` and `c · 2^k` built this
-    // way are one circuit and the shifts and negations around it. Built apart,
-    // each is a circuit of its own, and an identity that needs them related - the
-    // two sides of a zero test `(x·c - d) & (d - x·c)` - stays `unknown` past any
-    // budget, where shared it is proved in milliseconds.
+    // product by `odd` written as `ConstantProduct` writes it.
     inline bitwuzla::Term SharedConstantProduct(
         bitwuzla::TermManager &tm, const bitwuzla::Term &x, uint64_t c, uint32_t width
     ) {
@@ -101,9 +120,37 @@ namespace cobra {
                           ));
         }
         if (factor->shift != 0) {
-            product = tm.mk_term(bitwuzla::Kind::BV_SHL, { product, tm.mk_bv_value_uint64(sort, factor->shift) });
+            product = ConstShiftLeft(tm, product, factor->shift, width);
         }
         return factor->negated ? tm.mk_term(bitwuzla::Kind::BV_NEG, { product }) : product;
+    }
+
+    // Build `x * c` from an explicit shared odd base `odd_base` via `SharedProductRelation`.
+    inline std::optional< bitwuzla::Term > SharedConstantProductFromBase(
+        bitwuzla::TermManager &tm, const bitwuzla::Term &x, uint64_t c, uint32_t width, uint64_t odd_base
+    ) {
+        const auto rel = FindSharedProductRelation(odd_base, c, width);
+        if (rel.kind == SharedProductRelation::Kind::kNone) {
+            return std::nullopt;
+        }
+        const auto sort        = tm.mk_bv_sort(width);
+        bitwuzla::Term y = odd_base == 1
+            ? x
+            : ConstantProduct(tm, x, odd_base, width)
+                  .value_or(tm.mk_term(bitwuzla::Kind::BV_MUL, { x, tm.mk_bv_value_uint64(sort, odd_base) }));
+        if (rel.kind == SharedProductRelation::Kind::kModularRatio) {
+            return BalancedNafSum(tm, y, NafDigits(rel.ratio, width), width);
+        }
+        bitwuzla::Term base_term = ConstShiftLeft(tm, y, rel.shift, width);
+        if (rel.negated) {
+            base_term = tm.mk_term(bitwuzla::Kind::BV_NEG, { base_term });
+        }
+        if (rel.delta == 0) {
+            return base_term;
+        }
+        return tm.mk_term(
+            bitwuzla::Kind::BV_ADD, { base_term, BalancedNafSum(tm, x, NafDigits(rel.delta, width), width) }
+        );
     }
 
     // `x * c` at `width` bits as `encoding` writes it, or nothing where that is the
@@ -123,18 +170,14 @@ namespace cobra {
     }
 
     // The products of one question, for a translation that sees the whole
-    // question only once it has built it. The first build notes every product by
-    // a constant and its operand (`Note`) and writes each the way it always is;
-    // when some operand turned out to be multiplied by related constants
-    // (`Related`), the question is built once more after `Share`, and those
-    // products - only those - are `SharedConstantProduct`s (`Shared`). A question
-    // with no related products is built exactly as it was without this.
+    // question only once it has built it. Supports same-odd-factor, modular-ratio,
+    // and affine-sparse product sharing under one canonical base per `(x, width)`.
     class ConstantProducts
     {
       public:
         void Note(const bitwuzla::Term &x, uint64_t c, uint32_t width) {
-            if (!sharing_) {
-                noted_[x].emplace_back(c, width);
+            if (!sharing_ && width > 0 && width <= 64) {
+                noted_[x].emplace_back(c & ProductMask(width), width);
             }
         }
 
@@ -143,7 +186,7 @@ namespace cobra {
                 for (size_t i = 0; i < products.size(); ++i) {
                     for (size_t j = i + 1; j < products.size(); ++j) {
                         if (products[i].second == products[j].second
-                            && RelatedFactors(products[i].first, products[j].first, products[i].second))
+                            && RelatedBySharedProduct(products[i].first, products[j].first, products[i].second))
                         {
                             return true;
                         }
@@ -153,29 +196,124 @@ namespace cobra {
             return false;
         }
 
-        void Share() { sharing_ = true; }
+        void Share() {
+            sharing_ = true;
+            bases_.clear();
+            for (const auto &[x, products] : noted_) {
+                // Group noted constants by width and choose the odd base that covers the most
+                // distinct constants via modular-ratio / affine-sparse relations.
+                std::unordered_map< uint32_t, std::vector< uint64_t > > by_width;
+                for (const auto &[c, w] : products) {
+                    auto &vec = by_width[w];
+                    if (c != 0 && std::find(vec.begin(), vec.end(), c) == vec.end()) {
+                        vec.push_back(c);
+                    }
+                }
+                for (const auto &[w, consts] : by_width) {
+                    if (consts.size() < 2) {
+                        continue;
+                    }
+                    uint64_t best_base       = 0;
+                    size_t best_covered      = 0;
+                    size_t best_total_cost   = SIZE_MAX;
+                    size_t best_mod_ratios   = 0;
+                    for (const uint64_t c : consts) {
+                        const auto f = FactorOf(c, w);
+                        if (!f || f->odd <= 1) {
+                            continue;
+                        }
+                        size_t covered    = 0;
+                        size_t total_cost = 0;
+                        size_t mod_ratios = 0;
+                        for (const uint64_t other : consts) {
+                            const auto rel = FindSharedProductRelation(f->odd, other, w);
+                            if (rel.kind != SharedProductRelation::Kind::kNone) {
+                                ++covered;
+                                total_cost += rel.cost;
+                                if (rel.kind == SharedProductRelation::Kind::kModularRatio) {
+                                    ++mod_ratios;
+                                }
+                            }
+                        }
+                        const bool better = covered >= 2
+                            && (covered > best_covered
+                                || (covered == best_covered
+                                    && (total_cost < best_total_cost
+                                        || (total_cost == best_total_cost
+                                            && (mod_ratios > best_mod_ratios
+                                                || (mod_ratios == best_mod_ratios
+                                                    && f->odd < best_base))))));
+                        if (better) {
+                            best_covered    = covered;
+                            best_total_cost = total_cost;
+                            best_mod_ratios = mod_ratios;
+                            best_base       = f->odd;
+                        }
+                    }
+                    if (best_base != 0) {
+                        bases_[x][w] = best_base;
+                    }
+                }
+            }
+        }
 
         // Whether `x * c` is built on the shared product: after `Share`, and with
         // `x` noted multiplied by a constant related to `c`.
         bool Shared(const bitwuzla::Term &x, uint64_t c, uint32_t width) const {
-            if (!sharing_) {
+            if (!sharing_ || width == 0 || width > 64) {
                 return false;
+            }
+            c &= ProductMask(width);
+            if (const auto base = BaseFor(x, width)) {
+                if (FindSharedProductRelation(*base, c, width).kind != SharedProductRelation::Kind::kNone) {
+                    return true;
+                }
             }
             const auto found = noted_.find(x);
             if (found == noted_.end()) {
                 return false;
             }
             for (const auto &[other, other_width] : found->second) {
-                if (other_width == width && RelatedFactors(c, other, width)) {
+                if (other_width == width && RelatedBySharedProduct(c, other, width)) {
                     return true;
                 }
             }
             return false;
         }
 
+        // Encode `x * c` using the shared base for `(x, width)` when available,
+        // falling back to `EncodeConstantProduct`.
+        std::optional< bitwuzla::Term > Encode(
+            bitwuzla::TermManager &tm, const bitwuzla::Term &x, uint64_t c, uint32_t width,
+            ConstantProductEncoding encoding
+        ) const {
+            if (width == 0 || width > 64 || encoding == ConstantProductEncoding::kPlain) {
+                return std::nullopt;
+            }
+            c &= ProductMask(width);
+            if (sharing_ && encoding == ConstantProductEncoding::kRelated) {
+                if (const auto base = BaseFor(x, width)) {
+                    if (auto shared = SharedConstantProductFromBase(tm, x, c, width, *base)) {
+                        return shared;
+                    }
+                }
+            }
+            return EncodeConstantProduct(tm, x, c, width, encoding, Shared(x, c, width));
+        }
+
       private:
+        std::optional< uint64_t > BaseFor(const bitwuzla::Term &x, uint32_t width) const {
+            const auto it = bases_.find(x);
+            if (it == bases_.end()) {
+                return std::nullopt;
+            }
+            const auto wit = it->second.find(width);
+            return wit == it->second.end() ? std::nullopt : std::optional< uint64_t >(wit->second);
+        }
+
         bool sharing_ = false;
         std::unordered_map< bitwuzla::Term, std::vector< std::pair< uint64_t, uint32_t > > > noted_;
+        std::unordered_map< bitwuzla::Term, std::unordered_map< uint32_t, uint64_t > > bases_;
     };
 
 } // namespace cobra

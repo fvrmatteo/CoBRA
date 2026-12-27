@@ -192,8 +192,36 @@ namespace cobra {
                         );
                     } else if (amount == 1) {
                         remainder = ParityOf(operand, bitwidth);
+                    } else if (amount < bitwidth) {
+                        // Generalize beyond `amount == 1`: in a sum `2^t * Q + A`, every
+                        // term whose coefficient is divisible by `2^t` vanishes modulo `2^t`.
+                        // When only a single bitwise atom (or constant) remains mod `2^t`,
+                        // its low `t` bits are an exact bitwise atom.
+                        std::vector< LinearTerm > terms;
+                        uint64_t rem_const = 0;
+                        CollectLinearTerms(operand, 1, bitwidth, terms, rem_const);
+                        const uint64_t low_mask = Bitmask(static_cast< uint32_t >(amount));
+                        const LinearTerm *single_atom = nullptr;
+                        bool exact_rem = (rem_const & low_mask) == 0;
+                        for (const auto &term : terms) {
+                            const uint64_t low_c = term.coeff & low_mask;
+                            if (low_c == 0) {
+                                continue;
+                            }
+                            if (low_c == 1 && IsBitwiseAtom(*term.expr) && single_atom == nullptr) {
+                                single_atom = &term;
+                            } else {
+                                exact_rem = false;
+                                break;
+                            }
+                        }
+                        if (!exact_rem) {
+                            return nullptr;
+                        }
+                        remainder = single_atom == nullptr
+                            ? Expr::Constant(0)
+                            : Expr::BitwiseAnd(CloneExpr(*single_atom->expr), Expr::Constant(low_mask));
                     } else {
-                        // The low bits of a sum are no bitwise atom past the first.
                         return nullptr;
                     }
                     auto floored = Expr::Add(CloneExpr(operand), Expr::Negate(std::move(remainder)));

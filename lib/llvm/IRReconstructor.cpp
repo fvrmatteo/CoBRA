@@ -101,10 +101,19 @@ namespace cobra {
             return found;
         }
 
-        llvm::Value *Built(llvm::Value *value, IrReuse *reuse) {
-            if (reuse != nullptr) {
-                if (const auto *inst = llvm::dyn_cast< llvm::Instruction >(value)) {
+        struct SubtreeMemo
+        {
+            std::unordered_multimap< size_t, std::pair< const Expr *, llvm::Value * > > built;
+            llvm::SmallPtrSet< llvm::Instruction *, 16 > own_created;
+        };
+
+        llvm::Value *Built(llvm::Value *value, IrReuse *reuse, SubtreeMemo *memo = nullptr) {
+            if (auto *inst = llvm::dyn_cast< llvm::Instruction >(value)) {
+                if (reuse != nullptr) {
                     reuse->created.insert(inst);
+                }
+                if (memo != nullptr) {
+                    memo->own_created.insert(inst);
                 }
             }
             return value;
@@ -112,7 +121,7 @@ namespace cobra {
 
         llvm::Value *EmitBinary(
             llvm::Instruction::BinaryOps opcode, llvm::Value *lhs, llvm::Value *rhs,
-            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse
+            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse, SubtreeMemo *memo
         ) {
             if (reuse != nullptr) {
                 const bool commutative = llvm::Instruction::isCommutative(opcode);
@@ -127,12 +136,12 @@ namespace cobra {
                     return Read(found, *reuse);
                 }
             }
-            return Built(builder.CreateBinOp(opcode, lhs, rhs, name), reuse);
+            return Built(builder.CreateBinOp(opcode, lhs, rhs, name), reuse, memo);
         }
 
         llvm::Value *EmitCast(
             llvm::Instruction::CastOps opcode, llvm::Value *value, llvm::Type *type,
-            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse
+            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse, SubtreeMemo *memo
         ) {
             if (value->getType() == type) {
                 return value;
@@ -146,16 +155,20 @@ namespace cobra {
                     return Read(found, *reuse);
                 }
             }
-            return Built(builder.CreateCast(opcode, value, type, name), reuse);
+            return Built(builder.CreateCast(opcode, value, type, name), reuse, memo);
         }
 
         // Try to match or emit an `icmp` at a narrower width when both operands are
         // lossless extensions (or an extension and an in-range constant), so CoBRA
         // reuses dominating narrow comparisons like `icmp eq i16 %chunk, 0` instead of
         // duplicating wide `zext` + `icmp eq i64` SSA values.
+        //
+        // Never erase bypassed casts mid-reconstruction: they may still be referenced
+        // by `SubtreeMemo::built` (UAF) or identical (`za == zb`, double-free). Dead
+        // newly-created instructions are swept once after `Reconstruct` completes.
         llvm::Value *EmitCompare(
             llvm::CmpInst::Predicate predicate, llvm::Value *lhs, llvm::Value *rhs,
-            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse
+            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse, SubtreeMemo *memo
         ) {
             const auto try_narrow = [&](llvm::Value *&a, llvm::Value *&b) {
                 auto *za = llvm::dyn_cast< llvm::ZExtInst >(a);
@@ -174,32 +187,18 @@ namespace cobra {
                     || predicate == llvm::CmpInst::ICMP_SLE
                     || predicate == llvm::CmpInst::ICMP_SGT
                     || predicate == llvm::CmpInst::ICMP_SGE;
-                auto drop_if_created_dead = [&](llvm::Instruction *ext) {
-                    if (ext != nullptr && reuse != nullptr && reuse->created.contains(ext) && ext->use_empty()) {
-                        reuse->created.erase(ext);
-                        ext->eraseFromParent();
-                    }
-                };
                 if (eq_or_ult && za != nullptr && zb != nullptr
                     && za->getSrcTy() == zb->getSrcTy() && za->getSrcTy()->isIntegerTy())
                 {
-                    llvm::Value *na = za->getOperand(0);
-                    llvm::Value *nb = zb->getOperand(0);
-                    a = na;
-                    b = nb;
-                    drop_if_created_dead(za);
-                    drop_if_created_dead(zb);
+                    a = za->getOperand(0);
+                    b = zb->getOperand(0);
                     return;
                 }
                 if (eq_or_slt && sa != nullptr && sb != nullptr
                     && sa->getSrcTy() == sb->getSrcTy() && sa->getSrcTy()->isIntegerTy())
                 {
-                    llvm::Value *na = sa->getOperand(0);
-                    llvm::Value *nb = sb->getOperand(0);
-                    a = na;
-                    b = nb;
-                    drop_if_created_dead(sa);
-                    drop_if_created_dead(sb);
+                    a = sa->getOperand(0);
+                    b = sb->getOperand(0);
                     return;
                 }
                 auto narrow_with_const = [&](llvm::CastInst *ext, llvm::Value *other, bool is_zext,
@@ -219,7 +218,6 @@ namespace cobra {
                     }
                     out_ext   = ext->getOperand(0);
                     out_other = llvm::ConstantInt::get(ext->getSrcTy(), ci->getValue().trunc(narrow_bw));
-                    drop_if_created_dead(ext);
                     return true;
                 };
                 if (eq_or_ult && narrow_with_const(za, b, true, a, b)) {
@@ -253,29 +251,33 @@ namespace cobra {
                     return Read(found, *reuse);
                 }
             }
-            return Built(builder.CreateICmp(predicate, lhs, rhs, name), reuse);
+            return Built(builder.CreateICmp(predicate, lhs, rhs, name), reuse, memo);
         }
 
         llvm::Value *EmitSelect(
             llvm::Value *cond, llvm::Value *then_value, llvm::Value *else_value,
-            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse
+            llvm::IRBuilder<> &builder, const char *name, IrReuse *reuse, SubtreeMemo *memo
         ) {
             if (reuse != nullptr) {
-                auto *found = FindReader(then_value, else_value, *reuse, [&](const llvm::Instruction &inst) {
+                const auto matches = [&](const llvm::Instruction &inst) {
                     const auto *select = llvm::dyn_cast< llvm::SelectInst >(&inst);
                     return select != nullptr && select->getCondition() == cond
                         && select->getTrueValue() == then_value && select->getFalseValue() == else_value;
-                });
+                };
+                auto *found = FindReader(then_value, else_value, *reuse, matches);
+                if (found == nullptr) {
+                    found = FindReader(cond, nullptr, *reuse, matches);
+                }
                 if (found != nullptr) {
                     return Read(found, *reuse);
                 }
             }
-            return Built(builder.CreateSelect(cond, then_value, else_value, name), reuse);
+            return Built(builder.CreateSelect(cond, then_value, else_value, name), reuse, memo);
         }
 
         llvm::Value *MaterializeAtCandidateWidth(
             llvm::Value *value, llvm::IntegerType *target_ty, llvm::IRBuilder<> &builder,
-            IrReuse *reuse
+            IrReuse *reuse, SubtreeMemo *memo
         ) {
             auto *value_ty = llvm::dyn_cast< llvm::IntegerType >(value->getType());
             if (value_ty == nullptr || value_ty == target_ty) {
@@ -284,7 +286,7 @@ namespace cobra {
             const auto opcode = value_ty->getBitWidth() < target_ty->getBitWidth()
                 ? llvm::Instruction::ZExt
                 : llvm::Instruction::Trunc;
-            return EmitCast(opcode, value, target_ty, builder, "cobra.cast", reuse);
+            return EmitCast(opcode, value, target_ty, builder, "cobra.cast", reuse, memo);
         }
 
         // A node whose value is `low` where bit `bit` of `source` is clear and
@@ -419,18 +421,6 @@ namespace cobra {
     } // namespace
 
     namespace {
-        // Under `condition_forms`, each structurally distinct sub-expression of the
-        // rewrite is built once and read wherever it repeats. The reading of a
-        // `select` spells its else arm twice, and a condition put back over the
-        // values it was computed from repeats what they share; built once, a leaf
-        // beneath them is read once, which is what lets the caller count its reads
-        // over distinct sub-expressions when it decides what to freeze - without
-        // depending on `IrReuse` finding the copy among a leaf's first readers.
-        struct SubtreeMemo
-        {
-            std::unordered_multimap< size_t, std::pair< const Expr *, llvm::Value * > > built;
-        };
-
         llvm::Value *ReconstructNode(
             const Expr &expr, const MBACandidate &candidate, llvm::IRBuilder<> &builder,
             const std::vector< uint32_t > &var_map, LeafSupply *leaves, IrReuse *reuse,
@@ -468,10 +458,56 @@ namespace cobra {
         // Always enable intra-rewrite CSE (`&memo`) and canonical condition/sub/sext/select
         // lowering so rewrites match existing dominating SSA values and never duplicate
         // shared subexpressions.
-        return Reconstruct(
+        llvm::Value *result = Reconstruct(
             expr, candidate, builder, var_map, leaves, reuse, /*condition_forms=*/true, two_valued_selects,
             build_width, &memo
         );
+        // Sweep newly created instructions made dead by post-construction narrowing
+        // (e.g., `EmitCompare::try_narrow` bypassing freshly materialized `zext`/`sext`)
+        // now that `memo.built` will never be consulted again.
+        memo.built.clear();
+        for (bool progress = true; progress;) {
+            progress = false;
+            llvm::SmallVector< llvm::Instruction *, 8 > dead;
+            for (llvm::Instruction *inst : memo.own_created) {
+                if (inst != result && inst->use_empty()) {
+                    dead.push_back(inst);
+                }
+            }
+            for (llvm::Instruction *inst : dead) {
+                memo.own_created.erase(inst);
+                if (reuse != nullptr) {
+                    reuse->created.erase(inst);
+                }
+                inst->eraseFromParent();
+                progress = true;
+            }
+        }
+        if (reuse != nullptr && !reuse->reused.empty()) {
+            llvm::SmallPtrSet< const llvm::Value *, 32 > live;
+            llvm::SmallVector< const llvm::Value *, 32 > work{ result };
+            while (!work.empty()) {
+                const llvm::Value *v = work.pop_back_val();
+                if (v == nullptr || !live.insert(v).second) {
+                    continue;
+                }
+                if (const auto *inst = llvm::dyn_cast< llvm::Instruction >(v);
+                    inst != nullptr && memo.own_created.contains(const_cast< llvm::Instruction * >(inst)))
+                {
+                    for (const llvm::Value *op : inst->operands()) {
+                        work.push_back(op);
+                    }
+                }
+            }
+            llvm::erase_if(reuse->reused, [&](llvm::Instruction *inst) {
+                if (!live.contains(inst)) {
+                    reuse->seen.erase(inst);
+                    return true;
+                }
+                return false;
+            });
+        }
+        return result;
     }
 
     namespace {
@@ -487,9 +523,12 @@ namespace cobra {
             }
             if (leaves->freeze_on_use[index]) {
                 auto *frozen = builder.CreateFreeze(leaves->values[index], "cobra.freeze");
-                if (reuse != nullptr) {
-                    if (auto *inst = llvm::dyn_cast< llvm::Instruction >(frozen)) {
+                if (auto *inst = llvm::dyn_cast< llvm::Instruction >(frozen)) {
+                    if (reuse != nullptr) {
                         reuse->created.insert(inst);
+                    }
+                    if (memo != nullptr) {
+                        memo->own_created.insert(inst);
                     }
                 }
                 leaves->values[index]        = frozen;
@@ -532,7 +571,7 @@ namespace cobra {
             }
             auto *lhs = build(*cmp->children[0]);
             auto *rhs = build(*cmp->children[1]);
-            return EmitCompare(predicate, lhs, rhs, builder, "cobra.cond", reuse);
+            return EmitCompare(predicate, lhs, rhs, builder, "cobra.cond", reuse, memo);
         };
 
         // A sub-expression that is one of two values picked by one bit
@@ -565,27 +604,27 @@ namespace cobra {
                         if (read->bit + 1 == width) {
                             bit = EmitCompare(
                                 llvm::CmpInst::ICMP_SLT, source, llvm::ConstantInt::get(int_ty, 0), builder,
-                                "cobra.bit", reuse
+                                "cobra.bit", reuse, memo
                             );
                         } else if (read->bit == 0) {
                             bit = EmitCast(
-                                llvm::Instruction::Trunc, source, builder.getInt1Ty(), builder, "cobra.bit", reuse
+                                llvm::Instruction::Trunc, source, builder.getInt1Ty(), builder, "cobra.bit", reuse, memo
                             );
                         } else {
                             auto *masked = EmitBinary(
                                 llvm::Instruction::And, source,
-                                llvm::ConstantInt::get(int_ty, uint64_t{ 1 } << read->bit), builder, "cobra.bit", reuse
+                                llvm::ConstantInt::get(int_ty, uint64_t{ 1 } << read->bit), builder, "cobra.bit", reuse, memo
                             );
                             bit = EmitCompare(
                                 llvm::CmpInst::ICMP_NE, masked, llvm::ConstantInt::get(int_ty, 0), builder,
-                                "cobra.bit", reuse
+                                "cobra.bit", reuse, memo
                             );
                         }
                     }
                     if (bit != nullptr) {
                         return EmitSelect(
                             bit, llvm::ConstantInt::get(int_ty, read->high), llvm::ConstantInt::get(int_ty, read->low),
-                            builder, "cobra.pick", reuse
+                            builder, "cobra.pick", reuse, memo
                         );
                     }
                 }
@@ -606,7 +645,7 @@ namespace cobra {
                 if (!var_map.empty()) {
                     leaf_idx = var_map[expr.var_index];
                 }
-                return MaterializeAtCandidateWidth(leaf_value(leaf_idx), int_ty, builder, reuse);
+                return MaterializeAtCandidateWidth(leaf_value(leaf_idx), int_ty, builder, reuse, memo);
             }
 
             case Expr::Kind::kAdd: {
@@ -618,19 +657,33 @@ namespace cobra {
                             auto *minuend    = build(*expr.children[1 - side]);
                             auto *subtrahend = build(*expr.children[side]->children[0]);
                             return EmitBinary(
-                                llvm::Instruction::Sub, minuend, subtrahend, builder, "cobra.sub", reuse
+                                llvm::Instruction::Sub, minuend, subtrahend, builder, "cobra.sub", reuse, memo
                             );
                         }
                     }
                 }
                 auto *lhs = child(0);
                 auto *rhs = child(1);
-                return EmitBinary(llvm::Instruction::Add, lhs, rhs, builder, "cobra.add", reuse);
+                return EmitBinary(llvm::Instruction::Add, lhs, rhs, builder, "cobra.add", reuse, memo);
             }
             case Expr::Kind::kMul: {
+                const uint32_t width = int_ty->getBitWidth();
+                const uint64_t wmask = Bitmask(width);
+                for (unsigned side = 0; side < 2; ++side) {
+                    if (expr.children[side]->kind == Expr::Kind::kConstant) {
+                        const uint64_t c = expr.children[side]->constant_val & wmask;
+                        if (c == 0) {
+                            return llvm::ConstantInt::get(int_ty, 0);
+                        }
+                        if (c == 1) {
+                            return child(1 - side);
+                        }
+                        break;
+                    }
+                }
                 auto *lhs = child(0);
                 auto *rhs = child(1);
-                return EmitBinary(llvm::Instruction::Mul, lhs, rhs, builder, "cobra.mul", reuse);
+                return EmitBinary(llvm::Instruction::Mul, lhs, rhs, builder, "cobra.mul", reuse, memo);
             }
             // A mask on a leaf that only says what the leaf's known bits already
             // say is the tree's own reading of the leaf (`LeafBits`), not part of
@@ -703,8 +756,8 @@ namespace cobra {
                 auto *lhs = child(0);
                 auto *rhs = child(1);
                 return expr.kind == Expr::Kind::kAnd
-                    ? EmitBinary(llvm::Instruction::And, lhs, rhs, builder, "cobra.and", reuse)
-                    : EmitBinary(llvm::Instruction::Or, lhs, rhs, builder, "cobra.or", reuse);
+                    ? EmitBinary(llvm::Instruction::And, lhs, rhs, builder, "cobra.and", reuse, memo)
+                    : EmitBinary(llvm::Instruction::Or, lhs, rhs, builder, "cobra.or", reuse, memo);
             }
             case Expr::Kind::kXor: {
                 // `B ^ ((A ^ B) & -c)` is how a `select` of a comparison is read
@@ -732,17 +785,17 @@ namespace cobra {
                                 }
                                 auto *then_value = build(*diff.children[dside]);
                                 auto *else_value = build(other);
-                                return EmitSelect(cond, then_value, else_value, builder, "cobra.select", reuse);
+                                return EmitSelect(cond, then_value, else_value, builder, "cobra.select", reuse, memo);
                             }
                         }
                     }
                     if (auto *flipped = condition(expr); flipped != nullptr) {
-                        return EmitCast(llvm::Instruction::ZExt, flipped, int_ty, builder, "cobra.condext", reuse);
+                        return EmitCast(llvm::Instruction::ZExt, flipped, int_ty, builder, "cobra.condext", reuse, memo);
                     }
                 }
                 auto *lhs = child(0);
                 auto *rhs = child(1);
-                return EmitBinary(llvm::Instruction::Xor, lhs, rhs, builder, "cobra.xor", reuse);
+                return EmitBinary(llvm::Instruction::Xor, lhs, rhs, builder, "cobra.xor", reuse, memo);
             }
             // A comparison yields 0 or 1, so the i1 is widened back to the
             // candidate width to keep every node in the tree the same type.
@@ -753,18 +806,18 @@ namespace cobra {
                 auto *rhs = child(1);
                 llvm::Value *cmp = nullptr;
                 if (expr.kind == Expr::Kind::kCmpEq) {
-                    cmp = EmitCompare(llvm::CmpInst::ICMP_EQ, lhs, rhs, builder, "cobra.cmpeq", reuse);
+                    cmp = EmitCompare(llvm::CmpInst::ICMP_EQ, lhs, rhs, builder, "cobra.cmpeq", reuse, memo);
                 } else if (expr.kind == Expr::Kind::kCmpUlt) {
-                    cmp = EmitCompare(llvm::CmpInst::ICMP_ULT, lhs, rhs, builder, "cobra.cmpult", reuse);
+                    cmp = EmitCompare(llvm::CmpInst::ICMP_ULT, lhs, rhs, builder, "cobra.cmpult", reuse, memo);
                 } else {
-                    cmp = EmitCompare(llvm::CmpInst::ICMP_SLT, lhs, rhs, builder, "cobra.cmpslt", reuse);
+                    cmp = EmitCompare(llvm::CmpInst::ICMP_SLT, lhs, rhs, builder, "cobra.cmpslt", reuse, memo);
                 }
-                return EmitCast(llvm::Instruction::ZExt, cmp, int_ty, builder, "cobra.cmpext", reuse);
+                return EmitCast(llvm::Instruction::ZExt, cmp, int_ty, builder, "cobra.cmpext", reuse, memo);
             }
             case Expr::Kind::kNot: {
                 auto *operand = child(0);
                 auto *neg_one = llvm::ConstantInt::getAllOnesValue(int_ty);
-                return EmitBinary(llvm::Instruction::Xor, operand, neg_one, builder, "cobra.not", reuse);
+                return EmitBinary(llvm::Instruction::Xor, operand, neg_one, builder, "cobra.not", reuse, memo);
             }
             case Expr::Kind::kNeg: {
                 if (condition_forms) {
@@ -774,15 +827,15 @@ namespace cobra {
                     {
                         auto *value  = build(*negated.children[0]);
                         auto *amount = llvm::ConstantInt::get(int_ty, negated.constant_val);
-                        return EmitBinary(llvm::Instruction::AShr, value, amount, builder, "cobra.sign", reuse);
+                        return EmitBinary(llvm::Instruction::AShr, value, amount, builder, "cobra.sign", reuse, memo);
                     }
                     if (auto *cmp = condition(negated); cmp != nullptr) {
-                        return EmitCast(llvm::Instruction::SExt, cmp, int_ty, builder, "cobra.condsext", reuse);
+                        return EmitCast(llvm::Instruction::SExt, cmp, int_ty, builder, "cobra.condsext", reuse, memo);
                     }
                 }
                 auto *operand = child(0);
                 auto *zero    = llvm::ConstantInt::get(int_ty, 0);
-                return EmitBinary(llvm::Instruction::Sub, zero, operand, builder, "cobra.neg", reuse);
+                return EmitBinary(llvm::Instruction::Sub, zero, operand, builder, "cobra.neg", reuse, memo);
             }
             case Expr::Kind::kShr: {
                 auto *operand = child(0);
@@ -793,7 +846,7 @@ namespace cobra {
                     return llvm::ConstantInt::get(int_ty, 0);
                 }
                 auto *amount  = llvm::ConstantInt::get(int_ty, expr.constant_val);
-                return EmitBinary(llvm::Instruction::LShr, operand, amount, builder, "cobra.shr", reuse);
+                return EmitBinary(llvm::Instruction::LShr, operand, amount, builder, "cobra.shr", reuse, memo);
             }
         }
         return nullptr; // unreachable

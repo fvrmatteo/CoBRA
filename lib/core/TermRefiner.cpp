@@ -1,6 +1,7 @@
 #include "cobra/core/TermRefiner.h"
 #include "cobra/core/BitWidth.h"
 #include "cobra/core/Expr.h"
+#include "cobra/core/ExprUtils.h"
 #include "cobra/core/SemilinearIR.h"
 #include "cobra/core/Trace.h"
 #include <algorithm>
@@ -265,8 +266,11 @@ namespace cobra {
             auto decomp      = DecomposeAtom(ir.atom_table[term.atom_id], kMod);
             if (!decomp.valid) { continue; }
 
+            auto [repr_it, inserted] = basis_repr.emplace(decomp.basis_hash, decomp.basis);
+            if (!inserted && !ExprStructurallyEqual(*repr_it->second, *decomp.basis)) {
+                continue;
+            }
             in_group[i] = true;
-            basis_repr.emplace(decomp.basis_hash, decomp.basis);
             basis_groups[decomp.basis_hash].push_back(
                 {
                     .term           = { .coeff   = term.coeff,

@@ -177,6 +177,8 @@ namespace cobra {
             return kept;
         }
 
+        constexpr size_t kFastRandomPreProbes = 8;
+
         template< typename ProbeFn >
         bool ForEachFullWidthProbe(
             uint32_t num_vars, uint32_t bitwidth, uint32_t num_samples,
@@ -189,6 +191,20 @@ namespace cobra {
 
             auto zero_inputs = [&]() { std::fill(inputs.begin(), inputs.end(), 0); };
 
+            // Phase 0: 8 fast deterministic random probes to reject wrong
+            // candidates immediately before sweeping ~190 adversarial values.
+            {
+                uint64_t pre_rng = 0x517CC1B727220A95ULL
+                    ^ (static_cast< uint64_t >(bitwidth) * 2654435761ULL)
+                    ^ (static_cast< uint64_t >(num_vars) * 40503ULL);
+                for (size_t s = 0; s < kFastRandomPreProbes; ++s) {
+                    for (uint32_t v = 0; v < num_vars; ++v) {
+                        inputs[v] = Splitmix64(pre_rng) & kMask;
+                    }
+                    if (!probe_fn(probe_index++)) { return false; }
+                }
+            }
+
             // Phase 1: adversarial broadcast — all vars = same value.
             for (const auto &val : adv) {
                 std::fill(inputs.begin(), inputs.end(), val);
@@ -196,11 +212,14 @@ namespace cobra {
             }
 
             // Phase 2: adversarial per-variable — one var = value, rest = 0.
-            for (uint32_t v = 0; v < num_vars; ++v) {
-                for (const auto &val : adv) {
-                    zero_inputs();
-                    inputs[v] = val;
-                    if (!probe_fn(probe_index++)) { return false; }
+            // Skip for 1-var expressions where Phase 1 already tested every value.
+            if (num_vars > 1) {
+                for (uint32_t v = 0; v < num_vars; ++v) {
+                    for (const auto &val : adv) {
+                        zero_inputs();
+                        inputs[v] = val;
+                        if (!probe_fn(probe_index++)) { return false; }
+                    }
                 }
             }
 
@@ -211,11 +230,14 @@ namespace cobra {
             }
 
             // Phase 4: constant per-variable — one var = expression constant, rest = 0.
-            for (uint32_t v = 0; v < num_vars; ++v) {
-                for (const auto &val : expr_constants) {
-                    zero_inputs();
-                    inputs[v] = val;
-                    if (!probe_fn(probe_index++)) { return false; }
+            // Skip for 1-var expressions where Phase 3 already tested every constant.
+            if (num_vars > 1) {
+                for (uint32_t v = 0; v < num_vars; ++v) {
+                    for (const auto &val : expr_constants) {
+                        zero_inputs();
+                        inputs[v] = val;
+                        if (!probe_fn(probe_index++)) { return false; }
+                    }
                 }
             }
 
@@ -266,9 +288,9 @@ namespace cobra {
         // lazily as checks probe deeper.
         struct ProbeBaseline
         {
-            const Evaluator *eval = nullptr;
-            uint32_t num_vars     = 0;
-            uint32_t bitwidth     = 0;
+            uint64_t eval_id  = 0;
+            uint32_t num_vars = 0;
+            uint32_t bitwidth = 0;
             std::vector< uint64_t > values;
         };
 
@@ -282,7 +304,8 @@ namespace cobra {
     FullWidthProbeScope::FullWidthProbeScope(
         const Evaluator &eval, uint32_t num_vars, uint32_t bitwidth
     )
-        : state_(new ProbeBaseline{ .eval = &eval, .num_vars = num_vars, .bitwidth = bitwidth }),
+        : state_(new ProbeBaseline{
+            .eval_id = eval.IdentityId(), .num_vars = num_vars, .bitwidth = bitwidth }),
           previous_(ActiveBaseline()) {
         ActiveBaseline() = static_cast< ProbeBaseline * >(state_);
     }
@@ -400,13 +423,15 @@ namespace cobra {
         // instead of being recomputed for each one.
         auto *baseline = ActiveBaseline();
         if (baseline != nullptr
-            && (baseline->eval != &eval_original || baseline->num_vars != num_vars
-                || baseline->bitwidth != bitwidth))
+            && (baseline->eval_id == 0 || baseline->eval_id != eval_original.IdentityId()
+                || baseline->num_vars != num_vars || baseline->bitwidth != bitwidth))
         {
             baseline = nullptr;
         }
-        const size_t kIndepProbes =
-            baseline == nullptr ? 0 : BuildAdversarialValues(bitwidth).size() * (1 + num_vars);
+        const size_t kIndepProbes = baseline == nullptr
+            ? 0
+            : kFastRandomPreProbes
+                + BuildAdversarialValues(bitwidth).size() * (num_vars <= 1 ? 1 : (1 + num_vars));
 
         std::vector< uint64_t > failing_input;
         const bool passed = ForEachFullWidthProbe(

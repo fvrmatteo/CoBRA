@@ -5,6 +5,7 @@
 #include "cobra/core/SignatureChecker.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <optional>
 #include <random>
@@ -384,6 +385,199 @@ namespace cobra {
         return best;
         }
 
+        // Periodic low-bit affine recovery for 1-variable functions:
+        // recovers `f(x) = a*x + b + T[x & (2^k - 1)]` (`k in {1, 2}`) when every residue
+        // class `x == r (mod 2^k)` shares the exact same slope `a` across all probes
+        // (e.g. coupled low-bit XOR/OR perturbations of affine constant products).
+        std::unique_ptr< Expr > ReadAsPeriodicLowBitAffine(
+            const Expr &expr, const Expr &leaf, uint32_t bitwidth, uint64_t demanded
+        ) {
+            const uint64_t full = Bitmask(bitwidth);
+            demanded &= full;
+            if (demanded == 0 || bitwidth < 4 || bitwidth > 64) {
+                return nullptr;
+            }
+            const uint32_t bits = 64 - static_cast< uint32_t >(std::countl_zero(demanded));
+            if (bits < 4) {
+                return nullptr;
+            }
+            const uint64_t mask = Bitmask(bits);
+            const uint64_t l0   = EvalExpr(leaf, { 0ULL }, bitwidth);
+            const uint64_t l1   = EvalExpr(leaf, { full }, bitwidth);
+            const uint64_t free = (l0 ^ l1) & full;
+            if ((free & 1ULL) == 0) {
+                return nullptr;
+            }
+            const bool unmasked = (free & mask) == mask && (l0 & mask) == 0;
+            std::mt19937_64 rng(0x9E3779B97F4A7C15ULL ^ std::hash< Expr >{}(expr));
+
+            for (uint32_t k = 1; k <= 2; ++k) {
+                const uint64_t step = uint64_t{ 1 } << k;
+                const uint64_t rmask = step - 1;
+                if ((free & rmask) != rmask || (free & step) == 0 || k >= bits) {
+                    continue;
+                }
+                const uint64_t f0    = EvalExpr(expr, { 0ULL }, bitwidth) & mask;
+                const uint64_t fstep = EvalExpr(expr, { step }, bitwidth) & mask;
+                const uint64_t lstep = EvalExpr(leaf, { step }, bitwidth) & mask;
+                const uint64_t dl    = (lstep - (l0 & mask)) & mask;
+                if (dl != step) {
+                    continue;
+                }
+                const uint64_t df = (fstep - f0) & mask;
+                if ((df & rmask) != 0) {
+                    continue;
+                }
+                uint64_t slope = df >> k;
+                const uint32_t low_span = bits - k;
+                slope = Signed(slope, low_span, bitwidth);
+
+                // Build table indexed strictly by `lx & rmask` (matching emitted `leaf & rmask`).
+                std::array< uint64_t, 4 > table{};
+                std::array< bool, 4 > seen_r{};
+                for (uint64_t x_r = 0; x_r < step; ++x_r) {
+                    const uint64_t lr = EvalExpr(leaf, { x_r }, bitwidth) & mask;
+                    const uint64_t fr = EvalExpr(expr, { x_r }, bitwidth) & mask;
+                    const uint64_t r  = lr & rmask;
+                    if (seen_r[r]) {
+                        break;
+                    }
+                    seen_r[r] = true;
+                    table[r]  = (fr - (slope * lr)) & mask;
+                }
+                bool all_residues = true;
+                for (uint64_t r = 0; r < step; ++r) {
+                    if (!seen_r[r]) {
+                        all_residues = false;
+                        break;
+                    }
+                }
+                if (!all_residues) {
+                    continue;
+                }
+                // Absorb top-bit slope discrepancy into `slope` so pure affine functions
+                // whose top bits weren't determined by `df >> k` collapse to `slope * leaf + b0`
+                // instead of emitting spurious `±2^(bits-1) * (leaf & 1)` terms.
+                if (k == 1) {
+                    const uint64_t msb = uint64_t{ 1 } << (bits - 1);
+                    const uint64_t d1  = (table[1] - table[0]) & mask;
+                    if (d1 == msb) {
+                        slope    = (slope ^ msb) & mask;
+                        table[1] = table[0];
+                    }
+                }
+                // Validate on 48 random full-width probes indexed by `lx & rmask`.
+                bool all_match = true;
+                std::array< uint64_t, 48 > probe_xs{};
+                for (size_t p = 0; p < 48; ++p) {
+                    const uint64_t x    = (p < 4 ? ((full - p) & full) : (rng() & full));
+                    probe_xs[p]         = x;
+                    const uint64_t lx   = EvalExpr(leaf, { x }, bitwidth) & mask;
+                    const uint64_t fx   = EvalExpr(expr, { x }, bitwidth) & mask;
+                    const uint64_t r    = lx & rmask;
+                    const uint64_t pred = ((slope * lx) + table[r]) & mask;
+                    if (pred != fx) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (!all_match) {
+                    continue;
+                }
+                // Build compact expression from `slope * leaf + table[leaf & rmask]`.
+                auto mk_leaf = [&]() {
+                    return unmasked ? Expr::Variable(0) : CloneExpr(leaf);
+                };
+                const uint64_t b0 = table[0];
+                std::unique_ptr< Expr > res;
+                const auto add_term = [&](std::unique_ptr< Expr > t) {
+                    res = res == nullptr ? std::move(t) : Expr::Add(std::move(res), std::move(t));
+                };
+                if ((slope & mask) != 0) {
+                    add_term(Term(slope, mk_leaf(), bitwidth));
+                }
+                if ((b0 & mask) != 0) {
+                    add_term(Expr::Constant(Signed(b0, bits, bitwidth)));
+                }
+                if (k == 1) {
+                    const uint64_t d1 = (table[1] - b0) & mask;
+                    if (d1 != 0) {
+                        add_term(Term(
+                            Signed(d1, bits, bitwidth),
+                            Expr::BitwiseAnd(mk_leaf(), Expr::Constant(1)),
+                            bitwidth
+                        ));
+                    }
+                } else {
+                    // Möbius inversion on `r in {0,1,2,3}` with `b0 = (leaf & 1)`, `b1 = (leaf & 2) >> 1`.
+                    const uint64_t c1  = (table[1] - table[0]) & mask;
+                    const uint64_t c2  = (table[2] - table[0]) & mask;
+                    const uint64_t c12 = (table[3] - table[1] - table[2] + table[0]) & mask;
+                    if (c1 == (c2 >> 1) && (c2 & 1ULL) == 0 && c12 == 0) {
+                        if (c1 != 0) {
+                            add_term(Term(
+                                Signed(c1, bits, bitwidth),
+                                Expr::BitwiseAnd(mk_leaf(), Expr::Constant(3)),
+                                bitwidth
+                            ));
+                        }
+                    } else {
+                        if (c1 != 0) {
+                            add_term(Term(
+                                Signed(c1, bits, bitwidth),
+                                Expr::BitwiseAnd(mk_leaf(), Expr::Constant(1)),
+                                bitwidth
+                            ));
+                        }
+                        if (c2 != 0) {
+                            if ((c2 & 1ULL) == 0) {
+                                add_term(Term(
+                                    Signed(c2 >> 1, bits - 1, bitwidth),
+                                    Expr::BitwiseAnd(mk_leaf(), Expr::Constant(2)),
+                                    bitwidth
+                                ));
+                            } else {
+                                add_term(Term(
+                                    Signed(c2, bits, bitwidth),
+                                    Expr::BitwiseAnd(
+                                        Expr::LogicalShr(mk_leaf(), 1), Expr::Constant(1)
+                                    ),
+                                    bitwidth
+                                ));
+                            }
+                        }
+                        if (c12 != 0) {
+                            auto b0_e = Expr::BitwiseAnd(mk_leaf(), Expr::Constant(1));
+                            auto b1_e = Expr::BitwiseAnd(
+                                Expr::LogicalShr(mk_leaf(), 1), Expr::Constant(1)
+                            );
+                            add_term(Term(
+                                Signed(c12, bits, bitwidth),
+                                Expr::BitwiseAnd(std::move(b0_e), std::move(b1_e)),
+                                bitwidth
+                            ));
+                        }
+                    }
+                }
+                if (res == nullptr) {
+                    res = Expr::Constant(0);
+                }
+                // Verify the reconstructed AST agrees with `expr` on every probe before returning.
+                bool ast_ok = true;
+                for (const uint64_t x : probe_xs) {
+                    if ((EvalExpr(*res, { x }, bitwidth) & mask) != (EvalExpr(expr, { x }, bitwidth) & mask)) {
+                        ast_ok = false;
+                        break;
+                    }
+                }
+                if (!ast_ok) {
+                    continue;
+                }
+                return res;
+            }
+            return nullptr;
+        }
+
     } // namespace
 
     std::unique_ptr< Expr > ReadAsAffineOfLeaves(
@@ -414,10 +608,17 @@ namespace cobra {
                 masked_leaves.push_back(CloneExpr(*leaves[i]));
             }
         }
-        if (!tightened) {
-            return nullptr;
+        if (tightened) {
+            if (auto masked = ReadAsAffineOfLeavesImpl(expr, masked_leaves, bitwidth, demanded)) {
+                return masked;
+            }
         }
-        return ReadAsAffineOfLeavesImpl(expr, masked_leaves, bitwidth, demanded);
+        if (leaves.size() == 1 && leaves[0] != nullptr) {
+            if (auto periodic = ReadAsPeriodicLowBitAffine(expr, *leaves[0], bitwidth, demanded)) {
+                return periodic;
+            }
+        }
+        return nullptr;
     }
 
 } // namespace cobra

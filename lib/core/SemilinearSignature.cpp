@@ -61,24 +61,24 @@ namespace cobra {
 
                 case Expr::Kind::kAdd: {
                     for (size_t i = 0; i < len; ++i) { left[i] = (left[i] + right[i]) & kMask; }
-                    return std::move(left);
+                    return left;
                 }
                 case Expr::Kind::kMul: {
                     for (size_t i = 0; i < len; ++i) { left[i] = (left[i] * right[i]) & kMask; }
-                    return std::move(left);
+                    return left;
                 }
 
                 case Expr::Kind::kAnd: {
                     for (size_t i = 0; i < len; ++i) { left[i] = left[i] & right[i]; }
-                    return std::move(left);
+                    return left;
                 }
                 case Expr::Kind::kOr: {
                     for (size_t i = 0; i < len; ++i) { left[i] = (left[i] | right[i]) & kMask; }
-                    return std::move(left);
+                    return left;
                 }
                 case Expr::Kind::kXor: {
                     for (size_t i = 0; i < len; ++i) { left[i] = (left[i] ^ right[i]) & kMask; }
-                    return std::move(left);
+                    return left;
                 }
 
                 // This is concrete evaluation at particular inputs rather than
@@ -93,7 +93,7 @@ namespace cobra {
                                    ? ModCmpUlt(left[i], right[i], bitwidth)
                                    : ModCmpSlt(left[i], right[i], bitwidth));
                     }
-                    return std::move(left);
+                    return left;
                 }
             }
             return std::vector< uint64_t >(len, 0);
@@ -240,6 +240,31 @@ namespace cobra {
                     return false;
                 }
                 assignment[j] = 0;
+            }
+        }
+
+        // Guard against masked multi-variable bitwise terms (e.g., 2*(a & b & m))
+        // that are zero on all single-variable probes when num_vars > 8: test
+        // pairwise interactions on all-ones and alternating bit patterns.
+        for (uint32_t j = 0; j < num_vars; ++j) {
+            for (uint32_t k = j + 1; k < num_vars; ++k) {
+                const uint64_t patterns[] = { kMask, 0x5555555555555555ULL & kMask,
+                                              0xAAAAAAAAAAAAAAAAULL & kMask };
+                for (uint64_t pat : patterns) {
+                    assignment[j]          = pat;
+                    assignment[k]          = pat;
+                    const uint64_t kDelta  = (at() - kFZero) & kMask;
+                    const uint64_t kExpect = ((coeff[j] + coeff[k]) * pat) & kMask;
+                    assignment[j]          = 0;
+                    assignment[k]          = 0;
+                    if (kDelta != kExpect) {
+                        COBRA_TRACE(
+                            "SemilinearSig",
+                            "IsLinearShortcut: false (pair ({},{}) pat={:#x})", j, k, pat
+                        );
+                        return false;
+                    }
+                }
             }
         }
 

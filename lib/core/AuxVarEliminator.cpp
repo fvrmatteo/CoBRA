@@ -36,8 +36,8 @@ namespace cobra {
 
         bool
         IsSpurious(const std::vector< uint64_t > &sig, uint32_t var_bit, uint32_t num_vars) {
-            const size_t kLen      = 1ULL << num_vars;
-            const uint32_t kStride = 1U << var_bit;
+            const size_t kLen    = size_t{ 1 } << num_vars;
+            const size_t kStride = size_t{ 1 } << var_bit;
 
             for (size_t i = 0; i < kLen; ++i) {
                 if ((i & kStride) != 0u) { continue; }
@@ -87,13 +87,14 @@ namespace cobra {
                 + (static_cast< uint64_t >(num_vars) * 40503ULL) + 0xDEADBEEFULL;
 
             std::vector< uint64_t > inputs(num_vars);
+            EvaluatorWorkspace workspace;
             for (uint32_t s = 0; s < kNumSamples; ++s) {
                 for (uint32_t v = 0; v < num_vars; ++v) {
                     inputs[v] = Splitmix64(rng_state) & kMask;
                 }
-                const uint64_t kVal1 = eval(inputs) & kMask;
+                const uint64_t kVal1 = eval.EvaluateWithWorkspace(inputs, workspace) & kMask;
                 inputs[var_index]    = Splitmix64(rng_state) & kMask;
-                const uint64_t kVal2 = eval(inputs) & kMask;
+                const uint64_t kVal2 = eval.EvaluateWithWorkspace(inputs, workspace) & kMask;
                 if (kVal1 != kVal2) { return false; }
             }
             return true;

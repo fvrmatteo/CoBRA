@@ -1,4 +1,5 @@
 #include "cobra/core/BitwiseDecomposer.h"
+#include "cobra/core/BitWidth.h"
 #include "cobra/core/Expr.h"
 #include "cobra/core/Profile.h"
 #include "cobra/core/SignatureSimplifier.h"
@@ -159,9 +160,10 @@ namespace cobra {
     }
 
     std::vector< BitwiseSplitCandidate >
-    EnumerateBitwiseCandidates(const std::vector< uint64_t > &sig, uint32_t num_vars) {
+    EnumerateBitwiseCandidates(const std::vector< uint64_t > &sig, uint32_t num_vars, uint32_t bitwidth) {
         COBRA_ZONE_N("EnumerateBitwiseCandidates");
-        const size_t kHalf = sig.size() / 2;
+        const uint64_t kMask = Bitmask(bitwidth);
+        const size_t kHalf   = sig.size() / 2;
         std::vector< BitwiseSplitCandidate > candidates;
         std::vector< uint64_t > cof0;
         std::vector< uint64_t > cof1;
@@ -244,11 +246,11 @@ namespace cobra {
             }
 
             if (!kAllCof0Zero && !cof0.empty()) {
-                const uint64_t kDiff = cof1[0] - cof0[0];
+                const uint64_t kDiff = (cof1[0] - cof0[0]) & kMask;
                 if (kDiff != 0) {
                     bool add_match = true;
                     for (size_t j = 1; j < cof0.size(); ++j) {
-                        if ((cof1[j] - cof0[j]) != kDiff) {
+                        if (((cof1[j] - cof0[j]) & kMask) != kDiff) {
                             add_match = false;
                             break;
                         }

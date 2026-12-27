@@ -255,7 +255,7 @@ namespace cobra {
         SimplifyStructure(ir);
 
         auto plain = ReconstructMaskedAtoms(ir, {});
-        auto check = SelfCheckSemilinear(ir, *plain, vars, ctx.bitwidth);
+        auto check = SelfCheckSemilinear(payload.ctx.ir, *plain, vars, ctx.bitwidth);
         if (!check.passed) {
             COBRA_TRACE(
                 "Simplifier", "RunSemilinearCheck: self-check failed: {}", check.mismatch_detail
@@ -325,17 +325,19 @@ namespace cobra {
         // through such constants; the result then takes the same chain, and
         // whichever of the two reconstructs cheaper goes on. The chain's own
         // answer wins ties, so nothing it already handled changes.
-        if (auto solved = SolvePartitionsLinearly(payload.ctx.ir); solved.has_value()) {
-            SimplifyStructure(*solved);
-            rewrite_chain(*solved);
-            const auto kChainCost  = ComputeCost(*ReconstructMaskedAtoms(ir, {})).cost;
-            const auto kSolvedCost = ComputeCost(*ReconstructMaskedAtoms(*solved, {})).cost;
-            if (IsBetter(kSolvedCost, kChainCost)) {
-                COBRA_TRACE(
-                    "Simplifier", "RunSemilinearRewrite: partition solve wins ({} < {})",
-                    kSolvedCost.weighted_size, kChainCost.weighted_size
-                );
-                ir = std::move(*solved);
+        if (payload.ctx.ir.terms.size() > 1) {
+            if (auto solved = SolvePartitionsLinearly(payload.ctx.ir); solved.has_value()) {
+                SimplifyStructure(*solved);
+                rewrite_chain(*solved);
+                const auto kChainCost  = ComputeCost(*ReconstructMaskedAtoms(ir, {})).cost;
+                const auto kSolvedCost = ComputeCost(*ReconstructMaskedAtoms(*solved, {})).cost;
+                if (IsBetter(kSolvedCost, kChainCost)) {
+                    COBRA_TRACE(
+                        "Simplifier", "RunSemilinearRewrite: partition solve wins ({} < {})",
+                        kSolvedCost.weighted_size, kChainCost.weighted_size
+                    );
+                    ir = std::move(*solved);
+                }
             }
         }
 
@@ -344,17 +346,19 @@ namespace cobra {
         // as a single linear form over the translated variables it is one
         // answer; that reading goes on only when it reconstructs cheaper, and
         // it takes the same probe below as the others.
-        if (auto translated = SolvePartitionsByTranslation(payload.ctx.ir);
-            translated.has_value())
-        {
-            const auto kCurrentCost    = ComputeCost(*ReconstructMaskedAtoms(ir, {})).cost;
-            const auto kTranslatedCost = ComputeCost(*ReconstructMaskedAtoms(*translated, {})).cost;
-            if (IsBetter(kTranslatedCost, kCurrentCost)) {
-                COBRA_TRACE(
-                    "Simplifier", "RunSemilinearRewrite: translation wins ({} < {})",
-                    kTranslatedCost.weighted_size, kCurrentCost.weighted_size
-                );
-                ir = std::move(*translated);
+        if (payload.ctx.ir.terms.size() > 1) {
+            if (auto translated = SolvePartitionsByTranslation(payload.ctx.ir);
+                translated.has_value())
+            {
+                const auto kCurrentCost    = ComputeCost(*ReconstructMaskedAtoms(ir, {})).cost;
+                const auto kTranslatedCost = ComputeCost(*ReconstructMaskedAtoms(*translated, {})).cost;
+                if (IsBetter(kTranslatedCost, kCurrentCost)) {
+                    COBRA_TRACE(
+                        "Simplifier", "RunSemilinearRewrite: translation wins ({} < {})",
+                        kTranslatedCost.weighted_size, kCurrentCost.weighted_size
+                    );
+                    ir = std::move(*translated);
+                }
             }
         }
 

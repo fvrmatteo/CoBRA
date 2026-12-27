@@ -24,7 +24,7 @@ namespace cobra {
     // variables and gate types. Returns candidates sorted by
     // active_count ascending.
     std::vector< BitwiseSplitCandidate >
-    EnumerateBitwiseCandidates(const std::vector< uint64_t > &sig, uint32_t num_vars);
+    EnumerateBitwiseCandidates(const std::vector< uint64_t > &sig, uint32_t num_vars, uint32_t bitwidth = 64);
 
     // Count active variables in a signature (variables whose
     // flipping changes at least one signature entry).

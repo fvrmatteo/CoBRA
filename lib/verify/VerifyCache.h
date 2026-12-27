@@ -12,58 +12,136 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace cobra::verify_detail {
 
-    // Post-order text of the tree. Variables are already indices rather than
-    // names, so this is a canonical form: two expressions serialise identically
-    // exactly when they are the same tree.
-    inline void AppendExpr(std::string &out, const Expr &expr) {
-        out += static_cast< char >('a' + static_cast< int >(expr.kind));
+    inline uint64_t CacheWidthMask(uint32_t bitwidth) {
+        return bitwidth >= 64 ? ~uint64_t{ 0 } : ((uint64_t{ 1 } << bitwidth) - 1);
+    }
+
+    // 128-bit non-cryptographic structural hash formatted as 22 Base64 chars,
+    // fitting inside libc++ SSO (zero heap allocations per cache lookup).
+    struct VerifyHash128
+    {
+        uint64_t lo = 0xCBF29CE484222325ULL;
+        uint64_t hi = 0x9E3779B97F4A7C15ULL;
+
+        void Mix(uint64_t value) {
+            lo ^= value;
+            lo *= 0x100000001B3ULL;
+            hi ^= value + 0x9E3779B97F4A7C15ULL + (hi << 6) + (hi >> 2);
+            hi *= 0xBF58476D1CE4E5B9ULL;
+            hi ^= hi >> 31;
+        }
+
+        void MixBytes(std::string_view sv) {
+            Mix(static_cast< uint64_t >(sv.size()));
+            uint64_t chunk = 0;
+            unsigned shift = 0;
+            for (const char ch : sv) {
+                chunk |= static_cast< uint64_t >(static_cast< unsigned char >(ch)) << shift;
+                shift += 8;
+                if (shift == 64) {
+                    Mix(chunk);
+                    chunk = 0;
+                    shift = 0;
+                }
+            }
+            if (shift != 0) {
+                Mix(chunk);
+            }
+        }
+
+        std::string Encode() const {
+            static constexpr char kAlpha[65] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            std::string out(22, 'A');
+            uint64_t a = lo;
+            uint64_t b = hi;
+            for (size_t i = 0; i < 11; ++i) {
+                out[i]      = kAlpha[a & 63U];
+                a >>= 6;
+                out[11 + i] = kAlpha[b & 63U];
+                b >>= 6;
+            }
+            return out;
+        }
+    };
+
+    // Post-order structural hash of the tree. Constants are masked to `bitwidth` so two
+    // semantically identical constants (`-1` vs `0xFFFFFFFF` at 32-bit) share one key.
+    inline void HashExpr(VerifyHash128 &h, const Expr &expr, uint32_t bitwidth = 64) {
+        h.Mix(0x100ULL + static_cast< uint64_t >(expr.kind));
         switch (expr.kind) {
             case Expr::Kind::kConstant:
+                h.Mix(expr.constant_val & CacheWidthMask(bitwidth));
+                break;
             case Expr::Kind::kShr:
-                out += std::to_string(expr.constant_val);
+                h.Mix(expr.constant_val);
                 break;
             case Expr::Kind::kVariable:
-                out += std::to_string(expr.var_index);
+                h.Mix(expr.var_index);
                 break;
             default:
                 break;
         }
-        out += '(';
+        h.Mix(static_cast< uint64_t >(expr.children.size()));
         for (const auto &child : expr.children) {
-            AppendExpr(out, *child);
+            HashExpr(h, *child, bitwidth);
         }
-        out += ')';
+        h.Mix(0xFF00ULL + static_cast< uint64_t >(expr.kind));
     }
 
-    inline void AppendSettings(
-        std::string &out, uint32_t bitwidth, const std::vector< std::string > &var_names,
+    inline void HashSettings(
+        VerifyHash128 &h, uint32_t bitwidth, const std::vector< std::string > &var_names,
         const Z3VerificationSettings &settings
     ) {
-        out += '#';
-        out += std::to_string(bitwidth);
-        out += ':';
-        out += std::to_string(settings.timeout_ms);
-        out += ':';
-        out += std::to_string(static_cast< int >(settings.unknown_result_mode));
-        out += ':';
-        out += std::to_string(settings.rewrite_level);
-        // Whether a question comes back unknown depends on how its products by
-        // constants were written.
-        out += ':';
-        out += std::to_string(static_cast< int >(settings.constant_products));
-        // How many variables, not what they are called: the names never reach
-        // the solver, and a host names its leaves afresh every time it finds
-        // them, so a key holding them missed every question asked again. They
-        // only appear in a counterexample's text, which a hit replays from
-        // whichever asker was first.
-        out += ':';
-        out += std::to_string(var_names.size());
+        h.Mix(0x5E771465ULL);
+        h.Mix(bitwidth);
+        h.Mix(settings.timeout_ms);
+        h.Mix(static_cast< uint64_t >(settings.unknown_result_mode));
+        h.Mix(settings.rewrite_level);
+        h.Mix(static_cast< uint64_t >(settings.constant_products));
+        h.Mix(static_cast< uint64_t >(var_names.size()));
+    }
+
+    // Definite-answer key: mathematically independent of timeout, solver strategy,
+    // rewrite level, constant product encoding, and unknown-result policy.
+    inline std::string DefiniteExprQueryKey(
+        const Expr &original, const Expr &simplified,
+        size_t num_vars, uint32_t bitwidth
+    ) {
+        VerifyHash128 h;
+        h.Mix(0x44454645ULL);
+        HashExpr(h, original, bitwidth);
+        h.Mix(0x3D3D3D3DULL);
+        HashExpr(h, simplified, bitwidth);
+        h.Mix(bitwidth);
+        h.Mix(static_cast< uint64_t >(num_vars));
+        return h.Encode();
+    }
+
+    inline std::string DefiniteCoeffQueryKey(
+        const std::vector< uint64_t > &cob_coeffs, const Expr &simplified,
+        uint32_t num_vars, uint32_t bitwidth
+    ) {
+        const uint64_t mask = CacheWidthMask(bitwidth);
+        VerifyHash128 h;
+        h.Mix(0x44454643ULL);
+        h.Mix(num_vars);
+        h.Mix(static_cast< uint64_t >(cob_coeffs.size()));
+        for (uint64_t coeff : cob_coeffs) {
+            h.Mix(coeff & mask);
+        }
+        h.Mix(0x3D3D3D3DULL);
+        HashExpr(h, simplified, bitwidth);
+        h.Mix(bitwidth);
+        return h.Encode();
     }
 
     inline std::string ExprQueryKey(
@@ -71,12 +149,13 @@ namespace cobra::verify_detail {
         const std::vector< std::string > &var_names, uint32_t bitwidth,
         const Z3VerificationSettings &settings
     ) {
-        std::string key;
-        AppendExpr(key, original);
-        key += '=';
-        AppendExpr(key, simplified);
-        AppendSettings(key, bitwidth, var_names, settings);
-        return key;
+        VerifyHash128 h;
+        h.Mix(0x45585052ULL);
+        HashExpr(h, original, bitwidth);
+        h.Mix(0x3D3D3D3DULL);
+        HashExpr(h, simplified, bitwidth);
+        HashSettings(h, bitwidth, var_names, settings);
+        return h.Encode();
     }
 
     // The key of a question asked through `VerifyExprsWithStrategy`: a definite
@@ -87,12 +166,16 @@ namespace cobra::verify_detail {
         const std::vector< std::string > &var_names, uint32_t bitwidth,
         const Z3VerificationSettings &settings
     ) {
-        std::string key = ExprQueryKey(original, simplified, var_names, bitwidth, settings);
-        key += '|';
-        key += std::to_string(static_cast< int >(settings.strategy));
-        key += settings.sweep ? ":sweep:" : ":";
-        key += settings.llvm_passes;
-        return key;
+        VerifyHash128 h;
+        h.Mix(0x53545241ULL);
+        HashExpr(h, original, bitwidth);
+        h.Mix(0x3D3D3D3DULL);
+        HashExpr(h, simplified, bitwidth);
+        HashSettings(h, bitwidth, var_names, settings);
+        h.Mix(static_cast< uint64_t >(settings.strategy));
+        h.Mix(settings.sweep ? 1ULL : 0ULL);
+        h.MixBytes(settings.llvm_passes);
+        return h.Encode();
     }
 
     inline std::string CoeffQueryKey(
@@ -100,42 +183,37 @@ namespace cobra::verify_detail {
         const std::vector< std::string > &var_names, uint32_t num_vars, uint32_t bitwidth,
         const Z3VerificationSettings &settings
     ) {
-        std::string key = std::to_string(num_vars);
+        const uint64_t mask = CacheWidthMask(bitwidth);
+        VerifyHash128 h;
+        h.Mix(0x434F4546ULL);
+        h.Mix(num_vars);
+        h.Mix(static_cast< uint64_t >(cob_coeffs.size()));
         for (uint64_t coeff : cob_coeffs) {
-            key += ',';
-            key += std::to_string(coeff);
+            h.Mix(coeff & mask);
         }
-        key += '=';
-        AppendExpr(key, simplified);
-        AppendSettings(key, bitwidth, var_names, settings);
-        return key;
+        h.Mix(0x3D3D3D3DULL);
+        HashExpr(h, simplified, bitwidth);
+        HashSettings(h, bitwidth, var_names, settings);
+        return h.Encode();
     }
 
-    // Answers keyed by the exact query that was posed.
-    //
-    // Sound for both outcomes, unlike the shape caches the callers keep: the
-    // key spans both trees, the width, and the settings that decide how an
-    // UNKNOWN is reported, so a hit is the same question and not merely a
-    // similar one.
-    //
-    // Callers may ask from several threads at once (CoBRA's LLVM pass solves
-    // queued candidates on worker threads), so the table is locked and hands
-    // answers out by value: a reference into it would not survive another
-    // thread's insertion clearing it.
+    // Answers keyed by definite semantic key (timeout/strategy-independent) for
+    // proved/refuted answers and by full query key for unknowns.
     class QueryCache
     {
       public:
-        // An unknown is answered as the caller's policy says it is to be
-        // taken, as it would be had the solver been asked again: the key holds
-        // that policy too, but an unknown restored from a saved memo
-        // (`RestoreUnknownMemo`) knows only that it was unknown.
-        std::optional< Z3VerifyResult >
-        Find(const std::string &key, Z3UnknownResultMode unknown_mode) const {
-            const std::lock_guard< std::mutex > lock(mutex_);
-            if (const auto kEntry = entries_.find(key); kEntry != entries_.end()) {
+        std::optional< Z3VerifyResult > Find(
+            const std::string &definite_key, const std::string &full_key,
+            Z3UnknownResultMode unknown_mode
+        ) const {
+            const std::shared_lock< std::shared_mutex > lock(mutex_);
+            if (const auto kEntry = entries_.find(definite_key); kEntry != entries_.end()) {
                 return kEntry->second;
             }
-            const auto kUnknown = unknowns_.find(key);
+            if (const auto kPrev = prev_entries_.find(definite_key); kPrev != prev_entries_.end()) {
+                return kPrev->second;
+            }
+            const auto kUnknown = unknowns_.find(full_key);
             if (kUnknown == unknowns_.end()) {
                 return std::nullopt;
             }
@@ -144,36 +222,57 @@ namespace cobra::verify_detail {
             return result;
         }
 
-        // The questions answered "unknown", for a host that saves its analysis and
-        // resumes it: asked again, an unknown is the one answer that can come out
-        // differently, so a resumed run has to remember the same ones.
+        std::optional< Z3VerifyResult >
+        Find(const std::string &key, Z3UnknownResultMode unknown_mode) const {
+            return Find(key, key, unknown_mode);
+        }
+
         std::vector< std::pair< std::string, Z3VerifyResult > > Unknowns() const {
-            const std::lock_guard< std::mutex > lock(mutex_);
+            const std::shared_lock< std::shared_mutex > lock(mutex_);
             return { unknowns_.begin(), unknowns_.end() };
         }
 
-        Z3VerifyResult Insert(std::string key, const Z3VerifyResult &result) {
-            const std::lock_guard< std::mutex > lock(mutex_);
-            // Bounded because a run keeps producing new expressions; dropping
-            // a definite answer costs re-solving, not correctness.
-            //
-            // The unknowns are kept apart and only dropped past a much larger
-            // bound: asked again, an unknown is the one answer that can come
-            // out differently, so dropping one - a restored one above all -
-            // is how a resumed run stops deciding what the first one decided.
-            auto &table = result.unknown ? unknowns_ : entries_;
-            if (table.size() >= (result.unknown ? kMaxUnknowns : kMaxEntries)) {
-                table.clear();
+        Z3VerifyResult
+        Insert(std::string definite_key, std::string full_key, const Z3VerifyResult &result) {
+            const std::unique_lock< std::shared_mutex > lock(mutex_);
+            if (result.unknown) {
+                if (unknowns_.size() >= kMaxUnknowns) {
+                    unknowns_.clear();
+                    unknowns_by_def_.clear();
+                }
+                auto [it, inserted] = unknowns_.emplace(full_key, result);
+                if (inserted) {
+                    unknowns_by_def_[definite_key].push_back(std::move(full_key));
+                }
+                return it->second;
             }
-            return table.emplace(std::move(key), result).first->second;
+            unknowns_.erase(full_key);
+            if (const auto uit = unknowns_by_def_.find(definite_key); uit != unknowns_by_def_.end()) {
+                for (const auto &ukey : uit->second) {
+                    unknowns_.erase(ukey);
+                }
+                unknowns_by_def_.erase(uit);
+            }
+            if (entries_.size() >= kMaxEntries) {
+                prev_entries_ = std::move(entries_);
+                entries_.clear();
+            }
+            return entries_.emplace(std::move(definite_key), result).first->second;
+        }
+
+        Z3VerifyResult Insert(std::string key, const Z3VerifyResult &result) {
+            std::string full_copy = key;
+            return Insert(std::move(key), std::move(full_copy), result);
         }
 
       private:
         static constexpr size_t kMaxEntries  = size_t{ 1 } << 16;
         static constexpr size_t kMaxUnknowns = size_t{ 1 } << 18;
-        mutable std::mutex mutex_;
+        mutable std::shared_mutex mutex_;
         std::unordered_map< std::string, Z3VerifyResult > entries_;
+        std::unordered_map< std::string, Z3VerifyResult > prev_entries_;
         std::unordered_map< std::string, Z3VerifyResult > unknowns_;
+        std::unordered_map< std::string, std::vector< std::string > > unknowns_by_def_;
     };
 
     inline QueryCache &Cache() {

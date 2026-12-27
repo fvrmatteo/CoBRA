@@ -73,6 +73,38 @@ namespace cobra {
 
             auto mono = FactorialToMonomial(uni.terms, kW);
 
+            // Emit Horner form `x * (c_1 + x * (c_2 + ... + x * c_d))` when degree >= 2
+            // has >= 2 nonzero terms (reduces multiplications from O(d^2) to d).
+            size_t max_deg = 0;
+            size_t nonzero_deg = 0;
+            for (size_t j = 1; j < mono.size(); ++j) {
+                if (mono[j] != 0) {
+                    max_deg = j;
+                    ++nonzero_deg;
+                }
+            }
+            if (max_deg >= 2 && nonzero_deg >= 2) {
+                const uint32_t var_idx = static_cast< uint32_t >(i);
+                std::unique_ptr< Expr > acc = Expr::Constant(mono[max_deg]);
+                for (size_t d = max_deg; d-- > 1;) {
+                    if (acc->kind == Expr::Kind::kConstant) {
+                        acc = ApplyCoefficient(Expr::Variable(var_idx), acc->constant_val, kW);
+                    } else {
+                        acc = Expr::Mul(Expr::Variable(var_idx), std::move(acc));
+                    }
+                    if (mono[d] != 0) {
+                        acc = Expr::Add(std::move(acc), Expr::Constant(mono[d]));
+                    }
+                }
+                if (acc->kind == Expr::Kind::kConstant) {
+                    acc = ApplyCoefficient(Expr::Variable(var_idx), acc->constant_val, kW);
+                } else {
+                    acc = Expr::Mul(Expr::Variable(var_idx), std::move(acc));
+                }
+                var_exprs.push_back(std::move(acc));
+                continue;
+            }
+
             // Build per-degree terms: for each j with mono[j] != 0, emit
             // coeff * x^j. Power is built incrementally to avoid redundant
             // clones; we clone only when the power is reused across degrees.

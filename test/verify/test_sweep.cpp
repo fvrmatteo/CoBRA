@@ -266,3 +266,145 @@ TEST(Sweep, EvaluatesTermsAtAModelAndItsNeighbours) {
     // An input that leaves a constant out is not an input.
     EXPECT_FALSE(EvaluateTerm(t, value, { { { sp.id(), 0 } } }).has_value());
 }
+
+// Nested depth-3 linear MBA using `bvshl(..., 1)` and `(concat (extract 62 0 x) #b0)`
+// collapses bottom-up into pure bitwise XOR and proves UNSAT in milliseconds.
+TEST(Sweep, ProvesNestedShiftAndConcatLinearMBA) {
+    bitwuzla::TermManager t;
+    const auto sort = t.mk_bv_sort(64);
+    const Term v0   = t.mk_const(sort, "v0");
+    const Term v2   = t.mk_const(sort, "v2");
+    const Term v3   = t.mk_const(sort, "v3");
+    const Term one  = t.mk_bv_one(sort);
+    const Term zero = t.mk_bv_zero(sort);
+    const Term all1 = t.mk_bv_value_uint64(sort, ~uint64_t{ 0 });
+    const Term def0 = t.mk_term(
+        Kind::BV_SUB,
+        { t.mk_term(Kind::BV_XOR, { v3, v2 }),
+          t.mk_term(Kind::BV_SHL, { t.mk_term(Kind::BV_AND, { t.mk_term(Kind::BV_XOR, { v3, all1 }), v2 }), one }) }
+    );
+    const Term def1   = t.mk_term(Kind::BV_OR, { def0, v0 });
+    const Term def2   = t.mk_term(Kind::BV_SUB, { zero, t.mk_term(Kind::BV_AND, { def0, v0 }) });
+    const Term sum12  = t.mk_term(Kind::BV_ADD, { def1, def2 });
+    const Term low63  = t.mk_term(Kind::BV_EXTRACT, { t.mk_term(Kind::BV_AND, { sum12, v0 }) }, { 62, 0 });
+    const Term twice  = t.mk_term(Kind::BV_CONCAT, { low63, t.mk_bv_zero(t.mk_bv_sort(1)) });
+    const Term lhs    = t.mk_term(
+        Kind::BV_ADD,
+        { t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { v0, def1 }), def2 }),
+          t.mk_term(Kind::BV_NEG, { twice }) }
+    );
+    const Term question = t.mk_term(Kind::DISTINCT, { lhs, t.mk_term(Kind::BV_SUB, { v3, v2 }) });
+
+    SweepCounters counters;
+    const auto swept = SweepFormula(t, { question }, Budget(std::chrono::milliseconds(500)), &counters);
+    ASSERT_EQ(swept.size(), 1u);
+    EXPECT_GT(counters.proved, 0u);
+    EXPECT_EQ(Solve(t, swept, 500), bitwuzla::Result::UNSAT);
+}
+
+// Split borrow-shift identity across an arithmetic sum cancels `bvlshr(_, 1)` and
+// `ite(bvult, 2^63, 0)` cleanly via Theorem 1.
+TEST(Sweep, ProvesSplitBorrowShiftIdentity) {
+    bitwuzla::TermManager t;
+    const auto sort = t.mk_bv_sort(64);
+    const Term v0   = t.mk_const(sort, "v0");
+    const Term v1   = t.mk_const(sort, "v1");
+    const Term v2   = t.mk_const(sort, "v2");
+    const Term one  = t.mk_bv_one(sort);
+    const Term zero = t.mk_bv_zero(sort);
+    const Term all1 = t.mk_bv_value_uint64(sort, ~uint64_t{ 0 });
+    const Term top  = t.mk_bv_min_signed(sort);
+    const Term def0 = t.mk_term(Kind::BV_AND, { t.mk_term(Kind::BV_XOR, { v2, all1 }), v1 });
+    const Term def1 = t.mk_term(Kind::BV_AND, { v2, t.mk_term(Kind::BV_XOR, { v1, all1 }) });
+    const Term def2 = t.mk_term(Kind::BV_SUB, { zero, def1 });
+    const Term def3 = t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { def0, all1 }), def2 });
+    const Term def4 = t.mk_term(Kind::BV_XOR, { t.mk_term(Kind::BV_ADD, { def1, t.mk_term(Kind::BV_SUB, { zero, def0 }) }), v0 });
+    const Term s1   = t.mk_term(Kind::BV_SUB, { zero, t.mk_term(Kind::BV_AND, { def3, v0 }) });
+    const Term s2   = t.mk_term(Kind::BV_SHR, { t.mk_term(Kind::BV_XOR, { v0, all1 }), one });
+    const Term diff = t.mk_term(
+        Kind::BV_ADD,
+        { t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { def2, all1 }), def0 }),
+          t.mk_term(Kind::BV_SUB, { zero, def4 }) }
+    );
+    const Term s3   = t.mk_term(Kind::BV_SUB, { zero, t.mk_term(Kind::BV_SHR, { diff, one }) });
+    const Term b1   = t.mk_bv_one(t.mk_bv_sort(1));
+    const Term b0   = t.mk_bv_zero(t.mk_bv_sort(1));
+    const Term cond = t.mk_term(
+        Kind::EQUAL, { t.mk_term(Kind::ITE, { t.mk_term(Kind::BV_ULT, { def3, def4 }), b1, b0 }), b1 }
+    );
+    const Term s4  = t.mk_term(Kind::ITE, { cond, top, zero });
+    const Term lhs = t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { s1, s2 }), s3 }), s4 });
+    const Term rhs = t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_SUB, { zero, v1 }), t.mk_term(Kind::BV_SUB, { zero, v0 }) }), v2 });
+    const Term question = t.mk_term(Kind::DISTINCT, { lhs, rhs });
+
+    SweepCounters counters;
+    const auto swept = SweepFormula(t, { question }, Budget(std::chrono::milliseconds(1000)), &counters);
+    ASSERT_EQ(swept.size(), 1u);
+    EXPECT_GT(counters.proved, 0u);
+    EXPECT_EQ(Solve(t, swept, 500), bitwuzla::Result::UNSAT);
+}
+
+// Affine-atom basis alignment collapses `((v2 + x) - 2*(v2 & (x + c))) + c` to `v2 ^ (x + c)`,
+// canceling `(x + c)` against an outer XOR.
+TEST(Sweep, AlignsAffineAtomsForLinearMBA) {
+    bitwuzla::TermManager t;
+    const auto sort = t.mk_bv_sort(32);
+    const Term v2   = t.mk_const(sort, "v2");
+    const Term v3   = t.mk_const(sort, "v3");
+    const Term v4   = t.mk_const(sort, "v4");
+    const Term c    = t.mk_bv_value_uint64(sort, 0x388);
+    const Term one  = t.mk_bv_one(sort);
+    const Term def0 = t.mk_term(Kind::BV_ADD, { v3, c });
+    const Term inner = t.mk_term(
+        Kind::BV_ADD,
+        { t.mk_term(
+              Kind::BV_SUB,
+              { t.mk_term(Kind::BV_ADD, { v2, v3 }),
+                t.mk_term(Kind::BV_SHL, { t.mk_term(Kind::BV_AND, { v2, def0 }), one }) }
+          ),
+          c }
+    );
+    const Term lhs      = t.mk_term(Kind::BV_XOR, { inner, t.mk_term(Kind::BV_XOR, { def0, v4 }) });
+    const Term question = t.mk_term(Kind::DISTINCT, { lhs, t.mk_term(Kind::BV_XOR, { v2, v4 }) });
+
+    SweepCounters counters;
+    const auto swept = SweepFormula(t, { question }, Budget(std::chrono::milliseconds(500)), &counters);
+    ASSERT_EQ(swept.size(), 1u);
+    EXPECT_GT(counters.proved, 0u);
+    EXPECT_EQ(Solve(t, swept, 500), bitwuzla::Result::UNSAT);
+}
+
+// Repeated-subterm constant cut proves `(~@def3 + v3) & (@def3 - v3) == 0` in <1ms even
+// when `@def3` is an obfuscated borrow-shift tree.
+TEST(Sweep, CutsRepeatedSubtermsAgainstConstants) {
+    bitwuzla::TermManager t;
+    const auto sort64 = t.mk_bv_sort(64);
+    const auto sort32 = t.mk_bv_sort(32);
+    const Term v0     = t.mk_const(sort64, "v0");
+    const Term v1     = t.mk_const(sort32, "v1");
+    const Term v2     = t.mk_const(sort32, "v2");
+    const Term v3     = t.mk_const(sort64, "v3");
+    const Term one    = t.mk_bv_one(sort64);
+    const Term z1     = t.mk_term(Kind::BV_ZERO_EXTEND, { v1 }, { 32 });
+    const Term z2     = t.mk_term(Kind::BV_ZERO_EXTEND, { v2 }, { 32 });
+    const Term def0   = t.mk_term(Kind::BV_NOT, { z2 });
+    const Term def1   = t.mk_term(Kind::BV_SHR, { t.mk_term(Kind::BV_XOR, { z1, def0 }), one });
+    const Term def2   = t.mk_term(Kind::BV_SHR, { t.mk_term(Kind::BV_SUB, { def0, z1 }), one });
+    const Term def3   = t.mk_term(Kind::BV_SUB, { def1, def2 });
+    const Term def4   = t.mk_term(Kind::BV_NOT, { def3 });
+    const Term def5   = t.mk_term(
+        Kind::BV_AND, { t.mk_term(Kind::BV_ADD, { def4, v3 }), t.mk_term(Kind::BV_SUB, { def3, v3 }) }
+    );
+    const Term lhs = t.mk_term(
+        Kind::BV_ULT, { t.mk_term(Kind::BV_ADD, { t.mk_term(Kind::BV_ADD, { v0, def5 }), def4 }),
+                        t.mk_term(Kind::BV_ADD, { def5, def4 }) }
+    );
+    const Term rhs      = t.mk_term(Kind::BV_UGT, { v0, def3 });
+    const Term question = t.mk_term(Kind::DISTINCT, { lhs, rhs });
+
+    SweepCounters counters;
+    const auto swept = SweepFormula(t, { question }, Budget(std::chrono::milliseconds(500)), &counters);
+    ASSERT_EQ(swept.size(), 1u);
+    EXPECT_GT(counters.proved, 0u);
+    EXPECT_EQ(Solve(t, swept, 500), bitwuzla::Result::UNSAT);
+}

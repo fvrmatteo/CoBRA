@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace cobra {
@@ -72,11 +73,10 @@ namespace cobra {
                             if (products != nullptr) {
                                 products->Note(operand, factor, bitwidth);
                             }
-                            if (auto product = EncodeConstantProduct(
-                                    tm, operand, factor, bitwidth, encoding,
-                                    products != nullptr && products->Shared(operand, factor, bitwidth)
-                                ))
-                            {
+                            auto product = products != nullptr
+                                ? products->Encode(tm, operand, factor, bitwidth, encoding)
+                                : EncodeConstantProduct(tm, operand, factor, bitwidth, encoding, false);
+                            if (product) {
                                 return *product;
                             }
                         }
@@ -164,11 +164,10 @@ namespace cobra {
                 if (products != nullptr) {
                     products->Note(product, coeffs[i], bitwidth);
                 }
-                auto term = EncodeConstantProduct(
-                                tm, product, coeffs[i], bitwidth, encoding,
-                                products != nullptr && products->Shared(product, coeffs[i], bitwidth)
-                )
-                                .value_or(tm.mk_term(bitwuzla::Kind::BV_MUL, { coeff, product }));
+                auto encoded = products != nullptr
+                    ? products->Encode(tm, product, coeffs[i], bitwidth, encoding)
+                    : EncodeConstantProduct(tm, product, coeffs[i], bitwidth, encoding, false);
+                auto term = encoded.value_or(tm.mk_term(bitwuzla::Kind::BV_MUL, { coeff, product }));
                 result     = tm.mk_term(bitwuzla::Kind::BV_ADD, { result, term });
             }
             return result;
@@ -217,19 +216,180 @@ namespace cobra {
             out << formula;
         }
 
-        bitwuzla::Options BuildOptions(const Z3VerificationSettings &settings) {
+        class CancelTerminator final : public bitwuzla::Terminator
+        {
+          public:
+            explicit CancelTerminator(const std::atomic< bool > *cancel) : cancel_(cancel) {}
+            bool terminate() override {
+                return cancel_ != nullptr && cancel_->load(std::memory_order_relaxed);
+            }
+
+          private:
+            const std::atomic< bool > *cancel_;
+        };
+
+        // True when at least one wide (>=33-bit) BV_MUL exists in `(lhs, rhs)` and every
+        // wide BV_MUL has a constant operand (constant-product multiplication). Bitwuzla's
+        // default ABSTRACTION_BV_MUL wastes CEGAR refinement loops on 64-bit constant
+        // products before falling back to bit-blasting; disabling it goes straight to the
+        // optimized constant-multiplier circuit.
+        bool OnlyWideConstantProducts(const bitwuzla::Term &lhs, const bitwuzla::Term &rhs) {
+            std::unordered_set< uint64_t > seen;
+            std::vector< bitwuzla::Term > work{ lhs, rhs };
+            bool saw_wide_const_mul = false;
+            while (!work.empty()) {
+                bitwuzla::Term cur = std::move(work.back());
+                work.pop_back();
+                if (!seen.insert(cur.id()).second) {
+                    continue;
+                }
+                if (cur.kind() == bitwuzla::Kind::BV_MUL && cur.sort().bv_size() >= 33
+                    && cur.num_children() == 2)
+                {
+                    if (cur[0].is_value() || cur[1].is_value()) {
+                        saw_wide_const_mul = true;
+                    } else {
+                        return false;
+                    }
+                }
+                for (size_t i = 0; i < cur.num_children(); ++i) {
+                    work.push_back(cur[i]);
+                }
+            }
+            return saw_wide_const_mul;
+        }
+
+        bitwuzla::Options BuildOptions(
+            const Z3VerificationSettings &settings, uint64_t override_timeout_ms = 0,
+            bool disable_bv_mul_abstraction = false
+        ) {
             bitwuzla::Options options;
-            // Models are only read on the SAT path, where they carry the
-            // counterexample the caller reports.
-            options.set(bitwuzla::Option::PRODUCE_MODELS, true);
+            options.set(bitwuzla::Option::PRODUCE_MODELS, false);
+            if (disable_bv_mul_abstraction) {
+                options.set(bitwuzla::Option::ABSTRACTION_BV_MUL, false);
+            }
             // Deliberately no ABSTRACTION_INC_BITBLAST here. It changes the
             // answers Bitwuzla gives for these multiplication-heavy equivalence
             // proofs, which lets unsound simplifications through.
-            if (settings.timeout_ms > 0) {
-                options.set(bitwuzla::Option::TIME_LIMIT_PER, settings.timeout_ms);
+            const uint64_t limit = override_timeout_ms > 0 ? override_timeout_ms : settings.timeout_ms;
+            if (limit > 0) {
+                options.set(bitwuzla::Option::TIME_LIMIT_PER, limit);
             }
             options.set(bitwuzla::Option::REWRITE_LEVEL, static_cast< uint64_t >(settings.rewrite_level));
             return options;
+        }
+
+        // Sound uninterpreted-product abstraction with low-k-bit congruence:
+        // replaces every SHARED (occurring >= 2 times across `lhs` and `rhs`)
+        // >=17-bit BV_MUL with a fresh uninterpreted bitvector variable constrained
+        // to agree with the real product on its low `k = min(8, width)` bits.
+        // Abstracting single-use BV_MULs leaves their upper bits unconstrained and
+        // almost always produces a spurious SAT, so we only run when at least one
+        // wide BV_MUL is shared across `(lhs, rhs)` and the query has >= 50 ms budget.
+        bool TryProveByProductAbstraction(
+            bitwuzla::TermManager &tm, const bitwuzla::Term &lhs, const bitwuzla::Term &rhs,
+            const Z3VerificationSettings &settings
+        ) {
+            if (settings.timeout_ms > 0 && settings.timeout_ms < 50) {
+                return false;
+            }
+            // Count parent-reference occurrences of each >=17-bit BV_MUL in `(lhs, rhs)`.
+            std::unordered_map< uint64_t, uint32_t > mul_uses;
+            std::unordered_set< uint64_t > visited;
+            std::vector< bitwuzla::Term > stack;
+            stack.push_back(lhs);
+            stack.push_back(rhs);
+            while (!stack.empty()) {
+                auto t = std::move(stack.back());
+                stack.pop_back();
+                if (t.kind() == bitwuzla::Kind::BV_MUL && t.sort().is_bv() && t.sort().bv_size() >= 17) {
+                    ++mul_uses[t.id()];
+                }
+                if (!visited.insert(t.id()).second) {
+                    continue;
+                }
+                for (const auto &c : t.children()) {
+                    stack.push_back(c);
+                }
+            }
+            bool any_shared_mul = false;
+            for (const auto &[id, count] : mul_uses) {
+                if (count >= 2) {
+                    any_shared_mul = true;
+                    break;
+                }
+            }
+            if (!any_shared_mul) {
+                return false;
+            }
+
+            std::unordered_map< uint64_t, bitwuzla::Term > memo;
+            std::vector< bitwuzla::Term > constraints;
+            uint32_t fresh_id = 0;
+
+            auto abstract_term = [&](auto &self, const bitwuzla::Term &t) -> bitwuzla::Term {
+                const auto it = memo.find(t.id());
+                if (it != memo.end()) {
+                    return it->second;
+                }
+                const auto children = t.children();
+                std::vector< bitwuzla::Term > mapped;
+                mapped.reserve(children.size());
+                bool any_changed = false;
+                for (const auto &c : children) {
+                    auto mc = self(self, c);
+                    if (mc.id() != c.id()) {
+                        any_changed = true;
+                    }
+                    mapped.push_back(std::move(mc));
+                }
+                if (t.kind() == bitwuzla::Kind::BV_MUL && t.sort().is_bv() && t.sort().bv_size() >= 17) {
+                    const auto mit = mul_uses.find(t.id());
+                    if (mit != mul_uses.end() && mit->second >= 2) {
+                        const uint32_t w    = static_cast< uint32_t >(t.sort().bv_size());
+                        const uint32_t k    = std::min< uint32_t >(8, w);
+                        auto fresh          = tm.mk_const(t.sort(), "__pabs_" + std::to_string(fresh_id++));
+                        const auto lo_fresh = tm.mk_term(bitwuzla::Kind::BV_EXTRACT, { fresh }, { k - 1, 0 });
+                        const auto lo_a     = tm.mk_term(bitwuzla::Kind::BV_EXTRACT, { mapped[0] }, { k - 1, 0 });
+                        const auto lo_b     = tm.mk_term(bitwuzla::Kind::BV_EXTRACT, { mapped[1] }, { k - 1, 0 });
+                        const auto lo_prod  = tm.mk_term(bitwuzla::Kind::BV_MUL, { lo_a, lo_b });
+                        constraints.push_back(tm.mk_term(bitwuzla::Kind::EQUAL, { lo_fresh, lo_prod }));
+                        memo.emplace(t.id(), fresh);
+                        return fresh;
+                    }
+                }
+                bitwuzla::Term out = t;
+                if (any_changed) {
+                    const auto indices = t.indices();
+                    out = indices.empty() ? tm.mk_term(t.kind(), mapped)
+                                          : tm.mk_term(t.kind(), mapped, indices);
+                }
+                memo.emplace(t.id(), out);
+                return out;
+            };
+
+            const auto alhs = abstract_term(abstract_term, lhs);
+            const auto arhs = abstract_term(abstract_term, rhs);
+            if (constraints.empty()) {
+                return false;
+            }
+            const uint64_t abs_budget = settings.timeout_ms > 0
+                ? std::min< uint64_t >(15, std::max< uint64_t >(5, settings.timeout_ms / 20))
+                : 15;
+            bitwuzla::Bitwuzla solver(tm, BuildOptions(settings, abs_budget));
+            CancelTerminator cancel_term(settings.cancel);
+            if (settings.cancel != nullptr) {
+                solver.configure_terminator(&cancel_term);
+            }
+            for (const auto &c : constraints) {
+                solver.assert_formula(c);
+            }
+            solver.assert_formula(tm.mk_term(bitwuzla::Kind::DISTINCT, { alhs, arhs }));
+            const auto status = solver.check_sat();
+            if (settings.cancel != nullptr) {
+                solver.configure_terminator(nullptr);
+            }
+            return status == bitwuzla::Result::UNSAT;
         }
 
         // Assert lhs != rhs: UNSAT means no input separates the two expressions,
@@ -239,7 +399,31 @@ namespace cobra {
             const std::vector< bitwuzla::Term > &var_terms,
             const std::vector< std::string > &var_names, const Z3VerificationSettings &settings
         ) {
-            bitwuzla::Bitwuzla solver(tm, BuildOptions(settings));
+            (void) var_terms;
+            (void) var_names;
+            if (settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed)) {
+                Z3VerifyResult cancelled;
+                cancelled.unknown        = true;
+                cancelled.counterexample = "Bitwuzla cancelled";
+                return cancelled;
+            }
+            if (!DumpEnabled() && TryProveByProductAbstraction(tm, lhs, rhs, settings)) {
+                Z3VerifyResult proved;
+                proved.equivalent = true;
+                return proved;
+            }
+            if (settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed)) {
+                Z3VerifyResult cancelled;
+                cancelled.unknown        = true;
+                cancelled.counterexample = "Bitwuzla cancelled";
+                return cancelled;
+            }
+            const bool only_const_muls = OnlyWideConstantProducts(lhs, rhs);
+            bitwuzla::Bitwuzla solver(tm, BuildOptions(settings, 0, only_const_muls));
+            CancelTerminator cancel_term(settings.cancel);
+            if (settings.cancel != nullptr) {
+                solver.configure_terminator(&cancel_term);
+            }
             solver.assert_formula(tm.mk_term(bitwuzla::Kind::DISTINCT, { lhs, rhs }));
 
             // Printed before solving: afterwards Bitwuzla prints the formula its
@@ -247,6 +431,9 @@ namespace cobra {
             const std::string kFormula = DumpEnabled() ? PrintFormula(solver) : std::string{};
             const auto kStart     = std::chrono::steady_clock::now();
             const auto kStatus    = solver.check_sat();
+            if (settings.cancel != nullptr) {
+                solver.configure_terminator(nullptr);
+            }
             const auto kElapsed   = std::chrono::steady_clock::now() - kStart;
             const auto kElapsedMs =
                 std::chrono::duration_cast< std::chrono::milliseconds >(kElapsed).count();
@@ -260,15 +447,8 @@ namespace cobra {
             }
 
             if (kStatus == bitwuzla::Result::SAT) {
-                result.equivalent = false;
-                std::ostringstream ss;
-                for (size_t v = 0; v < var_terms.size(); ++v) {
-                    if (v != 0) {
-                        ss << ' ';
-                    }
-                    ss << var_names[v] << " = " << solver.get_value(var_terms[v]);
-                }
-                result.counterexample = ss.str();
+                result.equivalent     = false;
+                result.counterexample = "distinct (SAT)";
                 return result;
             }
 
@@ -306,9 +486,9 @@ namespace cobra {
     ) {
         using namespace verify_detail;
 
-        auto key =
-            CoeffQueryKey(cob_coeffs, simplified, var_names, num_vars, bitwidth, settings);
-        if (const auto cached = Cache().Find(key, settings.unknown_result_mode)) {
+        auto def_key = DefiniteCoeffQueryKey(cob_coeffs, simplified, num_vars, bitwidth);
+        auto key     = CoeffQueryKey(cob_coeffs, simplified, var_names, num_vars, bitwidth, settings);
+        if (const auto cached = Cache().Find(def_key, key, settings.unknown_result_mode)) {
             return *cached;
         }
 
@@ -327,10 +507,11 @@ namespace cobra {
             simpl    = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products, encoding);
         }
 
-        return Cache().Insert(
-            std::move(key),
-            CheckDisequality(tm, original, simpl, var_terms, var_names, settings)
-        );
+        auto res = CheckDisequality(tm, original, simpl, var_terms, var_names, settings);
+        if (res.unknown && settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed)) {
+            return res;
+        }
+        return Cache().Insert(std::move(def_key), std::move(key), std::move(res));
     }
 
     Z3VerifyResult Z3VerifyExprs(
@@ -340,8 +521,9 @@ namespace cobra {
     ) {
         using namespace verify_detail;
 
-        auto key = ExprQueryKey(original, simplified, var_names, bitwidth, settings);
-        if (const auto cached = Cache().Find(key, settings.unknown_result_mode)) {
+        auto def_key = DefiniteExprQueryKey(original, simplified, var_names.size(), bitwidth);
+        auto key     = ExprQueryKey(original, simplified, var_names, bitwidth, settings);
+        if (const auto cached = Cache().Find(def_key, key, settings.unknown_result_mode)) {
             return *cached;
         }
 
@@ -358,9 +540,11 @@ namespace cobra {
             rhs = BuildSmtExpr(tm, simplified, var_terms, bitwidth, &products, encoding);
         }
 
-        return Cache().Insert(
-            std::move(key), CheckDisequality(tm, lhs, rhs, var_terms, var_names, settings)
-        );
+        auto res = CheckDisequality(tm, lhs, rhs, var_terms, var_names, settings);
+        if (res.unknown && settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed)) {
+            return res;
+        }
+        return Cache().Insert(std::move(def_key), std::move(key), std::move(res));
     }
 
 } // namespace cobra

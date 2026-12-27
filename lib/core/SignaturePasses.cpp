@@ -214,7 +214,7 @@ namespace cobra {
             const WorkItem &item, const OrchestratorContext &ctx, bool require_root_depth,
             bool require_global_evaluator
         ) {
-            if (!item.group_id.has_value() || !HasDecompositionShortcutClass(item)) {
+            if (!item.group_id.has_value()) {
                 return false;
             }
             if (require_root_depth && item.signature_recursion_depth != 0) { return false; }
@@ -222,10 +222,12 @@ namespace cobra {
 
             const auto &sub_ctx = std::get< SignatureStatePayload >(item.payload).ctx;
             auto num_vars       = static_cast< uint32_t >(sub_ctx.real_vars.size());
-            return HasVerifiedCandidate(
-                ctx.competition_groups, *item.group_id,
-                VerifiedCandidateDecompositionCostBound(num_vars)
-            );
+            // Any verified constant / variable / unary answer (`cost <= 2`) is already
+            // minimal; for linear/semilinear classes keep the tighter `2*n + 1` shortcut.
+            const uint32_t bound = HasDecompositionShortcutClass(item)
+                ? VerifiedCandidateDecompositionCostBound(num_vars)
+                : 2U;
+            return HasVerifiedCandidate(ctx.competition_groups, *item.group_id, bound);
         }
 
         template< typename JoinT >
@@ -245,8 +247,15 @@ namespace cobra {
         ) {
             auto rebuilt_ast = CloneExpr(*join.full_ast);
             bool replaced    = false;
-            rebuilt_ast =
-                ReplaceByHash(std::move(rebuilt_ast), join.target_hash, replacement, replaced);
+            const Expr *target_expr = nullptr;
+            if constexpr (std::is_same_v< JoinT, OperandJoinState >) {
+                target_expr = join.original_mul.get();
+            } else if constexpr (std::is_same_v< JoinT, ProductJoinState >) {
+                target_expr = join.original_expr.get();
+            }
+            rebuilt_ast = ReplaceByHash(
+                std::move(rebuilt_ast), join.target_hash, replacement, replaced, target_expr
+            );
 
             auto new_cls = ClassifyStructural(*rebuilt_ast);
 
@@ -569,6 +578,14 @@ namespace cobra {
             pr.disposition = ItemDisposition::kConsumeCurrent;
             pr.decision    = PassDecision::kAdvance;
 
+            auto release_parent = [&]() {
+                if (cont.parent_group_id.has_value()) {
+                    auto resolved =
+                        ReleaseHandle(ctx.competition_groups, *cont.parent_group_id);
+                    if (resolved.has_value()) { pr.next.push_back(std::move(*resolved)); }
+                }
+            };
+
             if (!group.best.has_value()) {
                 ReasonDetail reason;
                 if (!group.technique_failures.empty()) {
@@ -583,7 +600,8 @@ namespace cobra {
                     };
                     reason.top.message = "Lifted substitute: no winner in group";
                 }
-                pr.decision = PassDecision::kBlocked;
+                release_parent();
+                pr.decision = pr.next.empty() ? PassDecision::kBlocked : PassDecision::kAdvance;
                 pr.reason   = std::move(reason);
                 return pr;
             }
@@ -610,7 +628,8 @@ namespace cobra {
 
             // Full-width verify against original evaluator.
             if (!cont.original_eval.has_value()) {
-                pr.decision = PassDecision::kBlocked;
+                release_parent();
+                pr.decision = pr.next.empty() ? PassDecision::kBlocked : PassDecision::kAdvance;
                 pr.reason   = ReasonDetail{
                     .top = {
                         .code    = { ReasonCategory::kGuardFailed,
@@ -634,7 +653,8 @@ namespace cobra {
                 kResidualGateProbeCount
             );
             if (!check.passed) {
-                pr.decision = PassDecision::kBlocked;
+                release_parent();
+                pr.decision = pr.next.empty() ? PassDecision::kBlocked : PassDecision::kAdvance;
                 pr.reason   = ReasonDetail{
                     .top = {
                         .code = { ReasonCategory::kVerifyFailed,
@@ -662,6 +682,7 @@ namespace cobra {
             cand_item.depth                 = item.depth;
             cand_item.rewrite_gen           = item.rewrite_gen;
             cand_item.attempted_mask        = item.attempted_mask;
+            cand_item.group_id              = cont.parent_group_id;
             cand_item.history               = item.history;
 
             pr.decision = PassDecision::kSolvedCandidate;
@@ -1093,6 +1114,16 @@ namespace cobra {
         if (!std::holds_alternative< SignatureStatePayload >(item.payload)) {
             return Ok(PassResult{ .decision = PassDecision::kNotApplicable });
         }
+        if (item.group_id.has_value()
+            && HasVerifiedCandidate(ctx.competition_groups, *item.group_id, 1U))
+        {
+            return Ok(
+                PassResult{
+                    .decision    = PassDecision::kNoProgress,
+                    .disposition = ItemDisposition::kRetainCurrent,
+                }
+            );
+        }
 
         const auto &sig_payload = std::get< SignatureStatePayload >(item.payload);
         const auto &sub_ctx     = sig_payload.ctx;
@@ -1282,6 +1313,16 @@ namespace cobra {
             }
         }
 
+        // Coefficient splitting requires bitwidth >= 2 (ModInverseOddHalf uses bitwidth - 1).
+        if (ctx.bitwidth < 2) {
+            return Ok(
+                PassResult{
+                    .decision    = PassDecision::kNoProgress,
+                    .disposition = ItemDisposition::kRetainCurrent,
+                }
+            );
+        }
+
         // Coefficient splitting
         auto split =
             SplitCoefficients(coeffs, *mapped_eval, num_vars, ctx.bitwidth, singleton_at_2);
@@ -1318,8 +1359,8 @@ namespace cobra {
         // Build CoB expression from residual coefficients.
         auto bit_expr = BuildCobExpr(residual, num_vars, ctx.bitwidth);
 
-        const bool bit_is_zero =
-            bit_expr && bit_expr->kind == Expr::Kind::kConstant && bit_expr->constant_val == 0;
+        const bool bit_is_const = bit_expr && bit_expr->kind == Expr::Kind::kConstant;
+        const bool bit_is_zero  = bit_is_const && bit_expr->constant_val == 0;
 
         // Build the prefix expression (singleton + poly, excluding CoB).
         std::unique_ptr< Expr > prefix;
@@ -1331,8 +1372,13 @@ namespace cobra {
 
         assert(item.group_id.has_value());
 
-        if (bit_is_zero) {
-            // Zero residual: prefix alone is the full answer.
+        if (bit_is_const) {
+            // Constant (including zero) residual: fold directly into prefix
+            // instead of spawning a full residual solver sub-pipeline for a constant.
+            if (!bit_is_zero) {
+                prefix = prefix ? Expr::Add(std::move(prefix), std::move(bit_expr))
+                                : std::move(bit_expr);
+            }
             if (!prefix) { prefix = Expr::Constant(0); }
 
             auto fw = FullWidthCheckEval(*mapped_eval, num_vars, *prefix, ctx.bitwidth);
@@ -1603,7 +1649,7 @@ namespace cobra {
             );
         }
 
-        auto candidates = EnumerateBitwiseCandidates(sig, num_vars);
+        auto candidates = EnumerateBitwiseCandidates(sig, num_vars, ctx.bitwidth);
         if (candidates.empty()) {
             return Ok(
                 PassResult{
@@ -1695,6 +1741,30 @@ namespace cobra {
                                    }
             };
 
+            // Build exact child evaluator for g(x_{!=k}) by fixing x_k to the
+            // gate's identity element: ~0 for kAnd, 1 for kMul, 0 for kOr/kXor/kAdd.
+            const uint64_t kMask = Bitmask(ctx.bitwidth);
+            const uint64_t kFixedVal = cand.gate == GateKind::kAnd ? kMask
+                : cand.gate == GateKind::kMul                      ? 1ULL
+                                                                   : 0ULL;
+            const auto child_arity = static_cast< uint32_t >(active_vars.size());
+            std::vector< uint32_t > child_local_indices(child_arity);
+            std::iota(child_local_indices.begin(), child_local_indices.end(), 0U);
+            Evaluator child_eval(
+                Evaluator::Function(
+                    [pe = *parent_eval, num_vars, var_k = cand.var_k, kFixedVal,
+                     active_ctx = active_context_indices, kMask](const std::vector< uint64_t > &in) mutable {
+                        std::vector< uint64_t > buf(num_vars, 0);
+                        buf[var_k] = kFixedVal;
+                        for (size_t i = 0; i < active_ctx.size() && i < in.size(); ++i) {
+                            buf[active_ctx[i]] = in[i];
+                        }
+                        return pe(buf) & kMask;
+                    }
+                ),
+                child_arity, EvaluatorTraceKind::kNone
+            );
+
             // Build child elimination result for the compacted sig
             EliminationResult child_elim;
             child_elim.reduced_sig = compacted_sig;
@@ -1706,7 +1776,7 @@ namespace cobra {
                     .sig                               = compacted_sig,
                     .real_vars                         = active_vars,
                     .elimination                       = std::move(child_elim),
-                    .original_indices                  = child_original_indices,
+                    .original_indices                  = std::move(child_local_indices),
                     .needs_original_space_verification = false,
                 },
             };
@@ -1717,8 +1787,8 @@ namespace cobra {
             child.attempted_mask            = 0;
             child.signature_recursion_depth = item.signature_recursion_depth + 1;
             child.group_id                  = child_group_id;
-            child.evaluator_override        = item.evaluator_override;
-            child.evaluator_override_arity  = item.evaluator_override_arity;
+            child.evaluator_override        = std::move(child_eval);
+            child.evaluator_override_arity  = child_arity;
             child.history                   = item.history;
 
             result.next.push_back(std::move(child));
@@ -1785,7 +1855,7 @@ namespace cobra {
             );
         }
 
-        auto candidates = EnumerateHybridCandidates(sig, num_vars);
+        auto candidates = EnumerateHybridCandidates(sig, num_vars, ctx.bitwidth);
         if (candidates.empty()) {
             return Ok(
                 PassResult{
@@ -1825,6 +1895,22 @@ namespace cobra {
                                   }
             };
 
+            // Build exact remainder evaluator for r(x) = f(x) ^ x_k or f(x) - x_k.
+            const uint64_t kMask = Bitmask(ctx.bitwidth);
+            std::vector< uint32_t > child_local_indices(num_vars);
+            std::iota(child_local_indices.begin(), child_local_indices.end(), 0U);
+            Evaluator child_eval(
+                Evaluator::Function(
+                    [pe = *parent_eval, var_k = cand.var_k, op = cand.op,
+                     kMask](const std::vector< uint64_t > &in) mutable {
+                        const uint64_t fv = pe(in) & kMask;
+                        const uint64_t vk = in[var_k] & kMask;
+                        return (op == ExtractOp::kXor ? (fv ^ vk) : (fv - vk)) & kMask;
+                    }
+                ),
+                num_vars, EvaluatorTraceKind::kNone
+            );
+
             // Hybrid uses full variable space (no compaction)
             WorkItem child;
             child.payload = SignatureStatePayload{
@@ -1835,7 +1921,7 @@ namespace cobra {
                         .reduced_sig = cand.r_sig,
                         .real_vars   = sub_ctx.real_vars,
                     },
-                    .original_indices                  = sub_ctx.original_indices,
+                    .original_indices                  = std::move(child_local_indices),
                     .needs_original_space_verification = false,
                 },
             };
@@ -1846,8 +1932,8 @@ namespace cobra {
             child.attempted_mask            = 0;
             child.signature_recursion_depth = item.signature_recursion_depth + 1;
             child.group_id                  = child_group_id;
-            child.evaluator_override        = item.evaluator_override;
-            child.evaluator_override_arity  = item.evaluator_override_arity;
+            child.evaluator_override        = std::move(child_eval);
+            child.evaluator_override_arity  = num_vars;
             child.history                   = item.history;
 
             result.next.push_back(std::move(child));

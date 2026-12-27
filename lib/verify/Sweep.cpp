@@ -1,5 +1,8 @@
 #include "cobra/verify/Sweep.h"
 
+#include "cobra/core/Expr.h"
+#include "cobra/core/RingProof.h"
+
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -41,17 +44,22 @@ namespace cobra {
         class LemmaTerminator final : public bitwuzla::Terminator
         {
           public:
-            LemmaTerminator(Clock::time_point deadline, const std::atomic< bool > *stop)
-                : deadline_(deadline), stop_(stop) {}
+            LemmaTerminator(
+                Clock::time_point deadline, const std::atomic< bool > *stop,
+                const std::atomic< bool > *cancel = nullptr
+            )
+                : deadline_(deadline), stop_(stop), cancel_(cancel) {}
 
             bool terminate() override {
                 return (stop_ != nullptr && stop_->load(std::memory_order_relaxed))
+                    || (cancel_ != nullptr && cancel_->load(std::memory_order_relaxed))
                     || Clock::now() >= deadline_;
             }
 
           private:
             Clock::time_point deadline_;
             const std::atomic< bool > *stop_;
+            const std::atomic< bool > *cancel_;
         };
 
         struct Node
@@ -75,13 +83,33 @@ namespace cobra {
                 }
                 Simulate();
 
+                // Index every `bvlshr(arg, 1)` (width >= 2) by `(width, arg_signature)` so
+                // arithmetic-shift-by-1 terms `bvlshr(P - Q, 1)` / `bvlshr(P + Q, 1)` can
+                // discover a sibling `bvlshr(P ^ Q, 1)` (or `bvlshr(~(P ^ Q), 1)`) in O(1).
+                shift1_nodes_.clear();
+                shift1_by_arg_.clear();
+                for (uint32_t i = 0; i < nodes_.size(); ++i) {
+                    const Node &n = nodes_[i];
+                    if (n.simulated && n.width >= 2 && n.term.kind() == Kind::BV_SHR
+                        && n.children.size() == 2 && nodes_[n.children[1]].term.is_value()
+                        && ValueOf(nodes_[n.children[1]].term, n.width) == 1)
+                    {
+                        shift1_nodes_.push_back(i);
+                        const uint32_t arg_idx = n.children[0];
+                        shift1_by_arg_[SignatureHash(arg_idx, n.width)].push_back(i);
+                    }
+                }
+
                 rebuilt_.resize(nodes_.size());
                 std::unordered_map< uint64_t, std::vector< uint32_t > > classes;
                 classes.reserve(nodes_.size());
                 bool sweeping = true;
                 for (uint32_t i = 0; i < nodes_.size(); ++i) {
                     const Node &node = nodes_[i];
-                    rebuilt_[i]      = Rebuilt(i);
+                    if (sweeping && Stopped()) {
+                        sweeping = false;
+                    }
+                    rebuilt_[i] = Rebuilt(i, sweeping);
                     if (!node.simulated) {
                         continue;
                     }
@@ -90,16 +118,27 @@ namespace cobra {
                         members.push_back(i);
                         continue;
                     }
-                    if (sweeping && Stopped()) {
-                        sweeping = false;
-                    }
                     if (!sweeping) {
                         continue;
+                    }
+
+                    // Exact carry/borrow shift cancellation when a sibling `bvlshr(P ^ Q, 1)`
+                    // exists at the same bitwidth (proved via exact identities over Z).
+                    if (shift1_nodes_.size() >= 2 && node.width >= 2) {
+                        if (auto rewritten = TryRewriteShift1(i)) {
+                            rebuilt_[i] = *rewritten;
+                            ++counters_.lemmas;
+                            ++counters_.synthesized;
+                            ++counters_.proved;
+                            members.push_back(i);
+                            continue;
+                        }
                     }
 
                     std::optional< Term > candidate;
                     bool synthesized = false;
                     bool linear      = false;
+                    bool from_class  = false;
                     if (IsConstant(i)) {
                         candidate = node.width == 0
                             ? (values_[i][0] != 0 ? terms_.mk_true() : terms_.mk_false())
@@ -107,7 +146,8 @@ namespace cobra {
                     } else {
                         for (uint32_t member : members) {
                             if (nodes_[member].width == node.width && AgreeOnAllSamples(i, member)) {
-                                candidate = rebuilt_[member];
+                                candidate  = rebuilt_[member];
+                                from_class = true;
                                 break;
                             }
                         }
@@ -132,7 +172,18 @@ namespace cobra {
                     if (synthesized) {
                         ++counters_.synthesized;
                     }
-                    const auto answer = Prove(rebuilt_[i], *candidate, linear);
+                    auto answer = Prove(rebuilt_[i], *candidate, linear);
+                    if (answer == bitwuzla::Result::UNKNOWN && from_class) {
+                        if (auto lin = SynthesizeLinear(i); lin && lin->id() != rebuilt_[i].id()) {
+                            ++counters_.lemmas;
+                            ++counters_.synthesized;
+                            const auto lin_ans = Prove(rebuilt_[i], *lin, true);
+                            if (lin_ans == bitwuzla::Result::UNSAT) {
+                                candidate = std::move(lin);
+                                answer    = lin_ans;
+                            }
+                        }
+                    }
                     if (answer == bitwuzla::Result::UNSAT) {
                         ++counters_.proved;
                         rebuilt_[i] = *candidate;
@@ -201,6 +252,7 @@ namespace cobra {
           private:
             bool Stopped() const {
                 return (settings_.stop != nullptr && settings_.stop->load(std::memory_order_relaxed))
+                    || (settings_.cancel != nullptr && settings_.cancel->load(std::memory_order_relaxed))
                     || Clock::now() >= settings_.deadline;
             }
 
@@ -243,13 +295,16 @@ namespace cobra {
                 }
             }
 
-            uint64_t SignatureHash(uint32_t i, unsigned width) const {
+            static uint64_t HashValues(const std::vector< uint64_t > &vals, unsigned width) {
                 uint64_t h = 0xCBF29CE484222325ULL ^ static_cast< uint64_t >(width);
-                const auto &vals = values_[i];
                 for (unsigned slot = 0; slot < kRandomSamples; ++slot) {
                     h = (h ^ vals[slot]) * 0x100000001B3ULL;
                 }
                 return h;
+            }
+
+            uint64_t SignatureHash(uint32_t i, unsigned width) const {
+                return HashValues(values_[i], width);
             }
 
             bool AgreeOnAllSamples(uint32_t a, uint32_t b) const {
@@ -551,8 +606,219 @@ namespace cobra {
                 ++counterexamples_;
             }
 
+            // Exact syntactic simplification & additive pair cancellation on `term`.
+            // 100% sound (identity rewrites only), never called when `sweeping == false`.
+            Term Canonicalize(const Term &term) {
+                const auto kind = term.kind();
+                const auto ch   = term.children();
+                if (kind == Kind::EQUAL && ch.size() == 2) {
+                    // `(= (ite c #b1 #b0) #b1) -> c`, `(= (ite c #b1 #b0) #b0) -> (not c)`.
+                    for (size_t side = 0; side < 2; ++side) {
+                        const Term &ite = ch[side];
+                        const Term &val = ch[1 - side];
+                        if (ite.kind() == Kind::ITE && val.is_value() && val.sort().is_bv()
+                            && val.sort().bv_size() == 1)
+                        {
+                            const auto ic = ite.children();
+                            if (ic.size() == 3 && ic[0].sort().is_bool() && ic[1].is_value()
+                                && ic[2].is_value())
+                            {
+                                const uint64_t t1 = ValueOf(ic[1], 1);
+                                const uint64_t t2 = ValueOf(ic[2], 1);
+                                const uint64_t tv = ValueOf(val, 1);
+                                if (t1 != t2) {
+                                    return tv == t1 ? ic[0] : terms_.mk_term(Kind::NOT, { ic[0] });
+                                }
+                            }
+                        }
+                    }
+                    return term;
+                }
+                if (!term.sort().is_bv() || term.sort().bv_size() > 64) {
+                    return term;
+                }
+                const unsigned w   = static_cast< unsigned >(term.sort().bv_size());
+                const uint64_t m   = Mask(w);
+                if (kind == Kind::BV_NOT && ch.size() == 1 && ch[0].kind() == Kind::BV_NOT) {
+                    return ch[0].children()[0];
+                }
+                if (kind == Kind::BV_NEG && ch.size() == 1 && ch[0].kind() == Kind::BV_NEG) {
+                    return ch[0].children()[0];
+                }
+                if (kind == Kind::BV_XOR && ch.size() == 2) {
+                    for (size_t side = 0; side < 2; ++side) {
+                        if (ch[side].is_value()) {
+                            const uint64_t v = ValueOf(ch[side], w);
+                            if (v == 0) {
+                                return ch[1 - side];
+                            }
+                            if (v == m) {
+                                const Term &other = ch[1 - side];
+                                return other.kind() == Kind::BV_NOT ? other.children()[0]
+                                                                    : terms_.mk_term(Kind::BV_NOT, { other });
+                            }
+                        }
+                    }
+                    if (ch[0].id() == ch[1].id()) {
+                        return terms_.mk_bv_zero(term.sort());
+                    }
+                    // `(x ^ y) ^ y -> x` and `(x ^ y) ^ x -> y` (exact XOR cancellation).
+                    for (size_t side = 0; side < 2; ++side) {
+                        const Term &nested = ch[side];
+                        const Term &other  = ch[1 - side];
+                        if (nested.kind() == Kind::BV_XOR && nested.children().size() == 2) {
+                            const auto nc = nested.children();
+                            if (nc[0].id() == other.id()) {
+                                return nc[1];
+                            }
+                            if (nc[1].id() == other.id()) {
+                                return nc[0];
+                            }
+                        }
+                        if (nested.kind() == Kind::BV_NOT && nested.children()[0].id() == other.id()) {
+                            return terms_.mk_bv_value_uint64(term.sort(), m);
+                        }
+                    }
+                }
+                if (kind == Kind::BV_OR && ch.size() == 2) {
+                    for (size_t side = 0; side < 2; ++side) {
+                        if (ch[side].is_value()) {
+                            const uint64_t v = ValueOf(ch[side], w);
+                            if (v == 0) {
+                                return ch[1 - side];
+                            }
+                            if (v == m) {
+                                return ch[side];
+                            }
+                        }
+                    }
+                    if (ch[0].id() == ch[1].id()) {
+                        return ch[0];
+                    }
+                }
+                if (kind == Kind::BV_AND && ch.size() == 2) {
+                    for (size_t side = 0; side < 2; ++side) {
+                        if (ch[side].is_value()) {
+                            const uint64_t v = ValueOf(ch[side], w);
+                            if (v == m) {
+                                return ch[1 - side];
+                            }
+                            if (v == 0) {
+                                return ch[side];
+                            }
+                        }
+                    }
+                    if (ch[0].id() == ch[1].id()) {
+                        return ch[0];
+                    }
+                }
+                if (kind == Kind::BV_SUB && ch.size() == 2) {
+                    if (ch[0].id() == ch[1].id()) {
+                        return terms_.mk_bv_zero(term.sort());
+                    }
+                    if (ch[1].is_value() && ValueOf(ch[1], w) == 0) {
+                        return ch[0];
+                    }
+                    if (ch[0].is_value() && ValueOf(ch[0], w) == 0) {
+                        return ch[1].kind() == Kind::BV_NEG ? ch[1].children()[0]
+                                                            : terms_.mk_term(Kind::BV_NEG, { ch[1] });
+                    }
+                }
+                if (kind == Kind::BV_ADD && ch.size() == 2) {
+                    for (size_t side = 0; side < 2; ++side) {
+                        if (ch[side].is_value() && ValueOf(ch[side], w) == 0) {
+                            return ch[1 - side];
+                        }
+                    }
+                }
+                if (kind == Kind::BV_ADD || kind == Kind::BV_SUB) {
+                    // Cancel identical opposite-sign top-level summands (`+X - X -> 0`) so
+                    // downstream linear synthesis sees only the surviving summands.
+                    std::vector< std::pair< Term, int64_t > > summands;
+                    uint64_t const_sum = 0;
+                    size_t raw_leaves  = 0;
+                    const auto collect = [&](auto &self, const Term &t, int64_t sign, unsigned depth) -> void {
+                        if (depth > 16 || raw_leaves > 32) {
+                            ++raw_leaves;
+                            summands.emplace_back(t, sign);
+                            return;
+                        }
+                        if (t.is_value()) {
+                            ++raw_leaves;
+                            const_sum = (const_sum + static_cast< uint64_t >(sign) * ValueOf(t, w)) & m;
+                            return;
+                        }
+                        const auto tc = t.children();
+                        if (t.kind() == Kind::BV_ADD) {
+                            for (const auto &c : tc) {
+                                self(self, c, sign, depth + 1);
+                            }
+                            return;
+                        }
+                        if (t.kind() == Kind::BV_SUB && tc.size() == 2) {
+                            self(self, tc[0], sign, depth + 1);
+                            self(self, tc[1], -sign, depth + 1);
+                            return;
+                        }
+                        if (t.kind() == Kind::BV_NEG && tc.size() == 1) {
+                            self(self, tc[0], -sign, depth + 1);
+                            return;
+                        }
+                        ++raw_leaves;
+                        for (auto &[existing, coeff] : summands) {
+                            if (existing.id() == t.id()) {
+                                coeff += sign;
+                                return;
+                            }
+                        }
+                        summands.emplace_back(t, sign);
+                    };
+                    collect(collect, term, 1, 0);
+                    if (raw_leaves <= 32) {
+                        bool any_canceled = false;
+                        for (const auto &[t, coeff] : summands) {
+                            if (coeff == 0) {
+                                any_canceled = true;
+                                break;
+                            }
+                        }
+                        if (any_canceled) {
+                            std::optional< Term > acc;
+                            for (const auto &[t, coeff] : summands) {
+                                if (coeff == 0) {
+                                    continue;
+                                }
+                                Term piece = coeff == 1    ? t
+                                           : coeff == -1   ? terms_.mk_term(Kind::BV_NEG, { t })
+                                                           : terms_.mk_term(
+                                                                 Kind::BV_MUL,
+                                                                 { terms_.mk_bv_value_uint64(
+                                                                       term.sort(),
+                                                                       static_cast< uint64_t >(coeff) & m
+                                                                   ),
+                                                                   t }
+                                                             );
+                                if (!acc) {
+                                    acc = piece;
+                                } else if (coeff == -1) {
+                                    acc = terms_.mk_term(Kind::BV_SUB, { *acc, t });
+                                } else {
+                                    acc = terms_.mk_term(Kind::BV_ADD, { *acc, piece });
+                                }
+                            }
+                            if (const_sum != 0) {
+                                const Term c = terms_.mk_bv_value_uint64(term.sort(), const_sum);
+                                acc = acc ? terms_.mk_term(Kind::BV_ADD, { *acc, c }) : c;
+                            }
+                            return acc ? *acc : terms_.mk_bv_zero(term.sort());
+                        }
+                    }
+                }
+                return term;
+            }
+
             // The node with the substitutions proved so far, children first.
-            Term Rebuilt(uint32_t i) {
+            Term Rebuilt(uint32_t i, bool canonicalize) {
                 const Node &node = nodes_[i];
                 if (node.variable || node.term.is_value() || node.children.empty()) {
                     return node.term;
@@ -565,10 +831,244 @@ namespace cobra {
                     children.push_back(rebuilt_[node.children[k]]);
                     changed = changed || children.back().id() != original[k].id();
                 }
-                if (!changed) {
-                    return node.term;
+                Term built = changed ? terms_.mk_term(node.term.kind(), children, node.term.indices()) : node.term;
+                return canonicalize ? Canonicalize(built) : built;
+            }
+
+            // Match `(bvshl x k)` or `(concat ((_ extract (W-1-k) 0) x) 0_k)` as `(1 << k) * x`.
+            static bool MatchConstShiftLeft(const Term &term, Term &inner, unsigned &shift) {
+                if (!term.sort().is_bv() || term.sort().bv_size() > 64) {
+                    return false;
                 }
-                return terms_.mk_term(node.term.kind(), children, node.term.indices());
+                const unsigned w = static_cast< unsigned >(term.sort().bv_size());
+                const auto ch    = term.children();
+                if (term.kind() == Kind::BV_SHL && ch.size() == 2 && ch[1].is_value()) {
+                    const uint64_t k = ValueOf(ch[1], w);
+                    if (k > 0 && k < w) {
+                        inner = ch[0];
+                        shift = static_cast< unsigned >(k);
+                        return true;
+                    }
+                    return false;
+                }
+                if (term.kind() == Kind::BV_CONCAT && ch.size() == 2 && ch[1].is_value()
+                    && ch[1].sort().is_bv() && ch[1].sort().bv_size() < w)
+                {
+                    const unsigned k = static_cast< unsigned >(ch[1].sort().bv_size());
+                    if (k > 0 && ValueOf(ch[1], k) == 0 && ch[0].kind() == Kind::BV_EXTRACT) {
+                        const auto idx = ch[0].indices();
+                        const Term src = ch[0].children()[0];
+                        if (idx.size() == 2 && idx[1] == 0 && idx[0] == w - 1 - k && src.sort().is_bv()
+                            && src.sort().bv_size() == w)
+                        {
+                            inner = src;
+                            shift = k;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            // Exact Theorem 1 / Theorem 2 carry-shift cancellation:
+            //   ((P - Q) >>u 1) == ((P ^ Q) >>u 1) - (~P & Q) + ite(P <u Q, 2^(W-1), 0)
+            //   ((P + Q) >>u 1) == ((P ^ Q) >>u 1) + (P & Q)  - ite((P + Q) <u P, 2^(W-1), 0)
+            // Fires only when `rebuilt_[i]` is `bvlshr(arg, 1)` over an arithmetic sum/diff
+            // and a sibling `bvlshr(other_arg, 1)` in the same formula matches `P ^ Q` (or `~(P ^ Q)`).
+            std::optional< Term > TryRewriteShift1(uint32_t i) {
+                const Term &rebuilt = rebuilt_[i];
+                const auto rch = rebuilt.children();
+                if (rebuilt.kind() != Kind::BV_SHR || rch.size() != 2) {
+                    return std::nullopt;
+                }
+                const unsigned w = nodes_[i].width;
+                if (w < 2 || !rch[1].is_value() || ValueOf(rch[1], w) != 1) {
+                    return std::nullopt;
+                }
+                const Term arg = rch[0];
+                if (arg.kind() != Kind::BV_ADD && arg.kind() != Kind::BV_SUB && arg.kind() != Kind::BV_NEG) {
+                    return std::nullopt;
+                }
+                // Flatten `arg` into signed unit summands (up to 5).
+                std::vector< std::pair< Term, int > > pieces;
+                const uint64_t m = Mask(w);
+                uint64_t c_acc   = 0;
+                bool ok          = true;
+                const auto flatten = [&](auto &self, const Term &t, int sign, unsigned depth) -> void {
+                    if (!ok || depth > 8 || pieces.size() > 5) {
+                        ok = false;
+                        return;
+                    }
+                    if (t.is_value()) {
+                        c_acc = (c_acc + static_cast< uint64_t >(sign) * ValueOf(t, w)) & m;
+                        return;
+                    }
+                    const auto tc = t.children();
+                    if (t.kind() == Kind::BV_ADD) {
+                        for (const auto &c : tc) {
+                            self(self, c, sign, depth + 1);
+                        }
+                        return;
+                    }
+                    if (t.kind() == Kind::BV_SUB && tc.size() == 2) {
+                        self(self, tc[0], sign, depth + 1);
+                        self(self, tc[1], -sign, depth + 1);
+                        return;
+                    }
+                    if (t.kind() == Kind::BV_NEG && tc.size() == 1) {
+                        self(self, tc[0], -sign, depth + 1);
+                        return;
+                    }
+                    pieces.emplace_back(t, sign);
+                };
+                flatten(flatten, arg, 1, 0);
+                if (!ok) {
+                    return std::nullopt;
+                }
+                if (c_acc != 0) {
+                    pieces.emplace_back(terms_.mk_bv_value_uint64(arg.sort(), c_acc), 1);
+                }
+                const size_t n = pieces.size();
+                if (n < 2 || n > 5) {
+                    return std::nullopt;
+                }
+                // Evaluate each summand on all sample slots once.
+                const size_t nslots = values_[i].size();
+                std::vector< std::vector< uint64_t > > pvals(n, std::vector< uint64_t >(nslots, 0));
+                std::unordered_map< uint64_t, uint64_t > memo;
+                try {
+                    for (unsigned slot = 0; slot < nslots; ++slot) {
+                        if (slot == kScratch) {
+                            continue;
+                        }
+                        memo.clear();
+                        for (size_t k = 0; k < n; ++k) {
+                            pvals[k][slot] = EvaluateTerm(pieces[k].first, slot, memo);
+                        }
+                    }
+                } catch (const std::invalid_argument &) {
+                    return std::nullopt;
+                }
+
+                const auto build_sum = [&](uint32_t mask_bits, int flip) -> Term {
+                    std::optional< Term > acc;
+                    for (size_t k = 0; k < n; ++k) {
+                        if (((mask_bits >> k) & 1u) == 0u) {
+                            continue;
+                        }
+                        const int s = pieces[k].second * flip;
+                        const Term &t = pieces[k].first;
+                        if (!acc) {
+                            acc = s > 0 ? t : terms_.mk_term(Kind::BV_NEG, { t });
+                        } else if (s > 0) {
+                            acc = terms_.mk_term(Kind::BV_ADD, { *acc, t });
+                        } else {
+                            acc = terms_.mk_term(Kind::BV_SUB, { *acc, t });
+                        }
+                    }
+                    return Canonicalize(*acc);
+                };
+
+                const uint32_t full = (uint32_t{ 1 } << n) - 1u;
+                std::vector< uint64_t > xvals(nslots, 0);
+                std::vector< uint64_t > nxvals(nslots, 0);
+                for (const bool is_sub : { true, false }) {
+                    for (uint32_t pmask = 1; pmask < full; ++pmask) {
+                        const uint32_t qmask = full ^ pmask;
+                        if (!is_sub && pmask > qmask) {
+                            continue;
+                        }
+                        for (unsigned slot = 0; slot < nslots; ++slot) {
+                            if (slot == kScratch) {
+                                continue;
+                            }
+                            uint64_t pv = 0;
+                            uint64_t qv = 0;
+                            for (size_t k = 0; k < n; ++k) {
+                                const uint64_t s = static_cast< uint64_t >(pieces[k].second);
+                                if ((pmask >> k) & 1u) {
+                                    pv += s * pvals[k][slot];
+                                } else {
+                                    qv += (is_sub ? (0 - s) : s) * pvals[k][slot];
+                                }
+                            }
+                            const uint64_t xv = (pv ^ qv) & m;
+                            xvals[slot]       = xv;
+                            nxvals[slot]      = (~xv) & m;
+                        }
+                        for (const bool inverted : { false, true }) {
+                            const auto &target_vals = inverted ? nxvals : xvals;
+                            const auto it = shift1_by_arg_.find(HashValues(target_vals, w));
+                            if (it == shift1_by_arg_.end()) {
+                                continue;
+                            }
+                            for (const uint32_t j : it->second) {
+                                if (j == i || nodes_[j].width != w) {
+                                    continue;
+                                }
+                                const uint32_t other_arg_idx = nodes_[j].children[0];
+                                bool all_match               = true;
+                                for (unsigned slot = 0; slot < nslots; ++slot) {
+                                    if (slot != kScratch && values_[other_arg_idx][slot] != target_vals[slot]) {
+                                        all_match = false;
+                                        break;
+                                    }
+                                }
+                                if (!all_match) {
+                                    continue;
+                                }
+                                const Term P = build_sum(pmask, 1);
+                                const Term Q = build_sum(qmask, is_sub ? -1 : 1);
+                                const Term other_shift = j < i ? rebuilt_[j] : Canonicalize(nodes_[j].term);
+                                const Term other_arg =
+                                    j < i ? rebuilt_[other_arg_idx] : Canonicalize(nodes_[other_arg_idx].term);
+                                const Term target_xor =
+                                    inverted ? Canonicalize(terms_.mk_term(Kind::BV_NOT, { other_arg })) : other_arg;
+                                const Term pxq = Canonicalize(terms_.mk_term(Kind::BV_XOR, { P, Q }));
+                                if (pxq.id() != target_xor.id()
+                                    && Prove(pxq, target_xor, false) != bitwuzla::Result::UNSAT)
+                                {
+                                    continue;
+                                }
+                                const Term combined = Canonicalize(
+                                    terms_.mk_term(is_sub ? Kind::BV_SUB : Kind::BV_ADD, { P, Q })
+                                );
+                                if (combined.id() != arg.id()
+                                    && Prove(combined, arg, false) != bitwuzla::Result::UNSAT)
+                                {
+                                    continue;
+                                }
+                                const auto sort   = arg.sort();
+                                const Term top    = terms_.mk_bv_value_uint64(sort, uint64_t{ 1 } << (w - 1));
+                                const Term zero   = terms_.mk_bv_zero(sort);
+                                const Term shiftx = inverted
+                                    ? terms_.mk_term(
+                                          Kind::BV_XOR, { terms_.mk_term(Kind::BV_NOT, { other_shift }), top }
+                                      )
+                                    : other_shift;
+                                if (is_sub) {
+                                    const Term borrow = terms_.mk_term(
+                                        Kind::ITE, { terms_.mk_term(Kind::BV_ULT, { P, Q }), top, zero }
+                                    );
+                                    const Term and_not = terms_.mk_term(
+                                        Kind::BV_AND, { Canonicalize(terms_.mk_term(Kind::BV_NOT, { P })), Q }
+                                    );
+                                    return Canonicalize(terms_.mk_term(
+                                        Kind::BV_ADD, { terms_.mk_term(Kind::BV_SUB, { shiftx, and_not }), borrow }
+                                    ));
+                                }
+                                const Term carry = terms_.mk_term(
+                                    Kind::ITE, { terms_.mk_term(Kind::BV_ULT, { arg, P }), top, zero }
+                                );
+                                const Term pq_and = terms_.mk_term(Kind::BV_AND, { P, Q });
+                                return Canonicalize(terms_.mk_term(
+                                    Kind::BV_SUB, { terms_.mk_term(Kind::BV_ADD, { shiftx, pq_and }), carry }
+                                ));
+                            }
+                        }
+                    }
+                }
+                return std::nullopt;
             }
 
             // The free constants `term` depends on, as nodes, or nothing when
@@ -643,9 +1143,19 @@ namespace cobra {
             // The subterms a linear MBA reading of a term treats as opaque: what
             // is below `+`, `-`, negation and multiplication by a constant, and
             // below `&`, `|`, `^` and `~` with no constant but 0 and -1 in them.
+            struct AffineSubst
+            {
+                size_t atom_index = 0;
+                int sign          = 1;
+                uint64_t offset   = 0; // `orig = sign * atoms[atom_index] + offset`
+            };
+
             struct LinearShape
             {
                 std::vector< Term > atoms;
+                std::unordered_set< uint64_t > bitwise_atoms;
+                std::unordered_map< uint64_t, AffineSubst > affine_subst;
+                std::vector< Term > prove_atoms; // free atoms for `Prove` when `affine_subst` aligns bases
                 bool fits = true;
                 // The terms already walked, as read under a bitwise operator
                 // and as read under an arithmetic one. Terms are shared, so a
@@ -684,6 +1194,14 @@ namespace cobra {
                 }
                 if (!term.is_const()) {
                     const auto children = term.children();
+                    if (!bitwise) {
+                        Term shifted_inner;
+                        unsigned shift_amt = 0;
+                        if (MatchConstShiftLeft(term, shifted_inner, shift_amt)) {
+                            AtomsOf(shifted_inner, false, shape);
+                            return;
+                        }
+                    }
                     switch (term.kind()) {
                         case Kind::BV_ADD:
                         case Kind::BV_SUB:
@@ -715,9 +1233,87 @@ namespace cobra {
                             break;
                     }
                 }
+                if (bitwise) {
+                    shape.bitwise_atoms.insert(term.id());
+                }
                 if (AtomIndex(shape, term) < 0) {
                     shape.atoms.push_back(term);
-                    shape.fits = shape.atoms.size() <= kMaxSupport;
+                    // Allow up to `kMaxSupport + 1` before affine-basis alignment merges `x` into `x + c`.
+                    shape.fits = shape.atoms.size() <= kMaxSupport + 1;
+                }
+            }
+
+            // If an arithmetic-only atom `x` is a constant shift of a bitwise atom `A = x + c`
+            // (e.g., `((v2 + x) - 2*(v2 & (x + c))) + c`), substitute `x = A - c` so `x` and `A`
+            // collapse into one atom and cancel `c`.
+            static void AlignAffineAtoms(LinearShape &shape, uint64_t mask) {
+                if (!shape.fits || shape.atoms.size() < 2) {
+                    shape.fits = shape.fits && shape.atoms.size() <= kMaxSupport;
+                    return;
+                }
+                std::unordered_map< uint64_t, Term > base_of_aligned;
+                std::vector< Term > kept;
+                kept.reserve(shape.atoms.size());
+                // Keep all bitwise atoms first; check arithmetic-only atoms against them.
+                for (const auto &atom : shape.atoms) {
+                    if (shape.bitwise_atoms.contains(atom.id())) {
+                        kept.push_back(atom);
+                    }
+                }
+                for (const auto &atom : shape.atoms) {
+                    if (shape.bitwise_atoms.contains(atom.id())) {
+                        continue;
+                    }
+                    bool merged = false;
+                    for (size_t idx = 0; idx < kept.size(); ++idx) {
+                        const Term &A = kept[idx];
+                        const auto ch = A.children();
+                        if (A.kind() == Kind::BV_ADD && ch.size() == 2) {
+                            for (size_t side = 0; side < 2; ++side) {
+                                if (ch[side].id() == atom.id() && ch[1 - side].is_value()) {
+                                    const uint64_t c = ValueOf(ch[1 - side], static_cast< unsigned >(A.sort().bv_size()));
+                                    shape.affine_subst[atom.id()] = AffineSubst{ idx, 1, (0 - c) & mask };
+                                    base_of_aligned[A.id()]       = atom;
+                                    merged                        = true;
+                                    break;
+                                }
+                            }
+                        } else if (A.kind() == Kind::BV_SUB && ch.size() == 2) {
+                            if (ch[0].id() == atom.id() && ch[1].is_value()) {
+                                const uint64_t c = ValueOf(ch[1], static_cast< unsigned >(A.sort().bv_size()));
+                                shape.affine_subst[atom.id()] = AffineSubst{ idx, 1, c & mask };
+                                base_of_aligned[A.id()]       = atom;
+                                merged                        = true;
+                            } else if (ch[1].id() == atom.id() && ch[0].is_value()) {
+                                const uint64_t c = ValueOf(ch[0], static_cast< unsigned >(A.sort().bv_size()));
+                                shape.affine_subst[atom.id()] = AffineSubst{ idx, -1, c & mask };
+                                base_of_aligned[A.id()]       = atom;
+                                merged                        = true;
+                            }
+                        } else if (A.kind() == Kind::BV_NEG && ch.size() == 1 && ch[0].id() == atom.id()) {
+                            shape.affine_subst[atom.id()] = AffineSubst{ idx, -1, 0 };
+                            base_of_aligned[A.id()]       = atom;
+                            merged                        = true;
+                        }
+                        if (merged) {
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        kept.push_back(atom);
+                    }
+                }
+                shape.atoms = std::move(kept);
+                shape.fits  = shape.atoms.size() <= kMaxSupport;
+                if (!shape.affine_subst.empty()) {
+                    shape.prove_atoms.reserve(shape.atoms.size());
+                    for (const auto &atom : shape.atoms) {
+                        if (const auto it = base_of_aligned.find(atom.id()); it != base_of_aligned.end()) {
+                            shape.prove_atoms.push_back(it->second);
+                        } else {
+                            shape.prove_atoms.push_back(atom);
+                        }
+                    }
                 }
             }
 
@@ -789,6 +1385,18 @@ namespace cobra {
                 }
                 if (const int atom = AtomIndex(shape, term); atom >= 0) {
                     return (bits >> atom) & 1;
+                }
+                if (const auto sub = shape.affine_subst.find(term.id()); sub != shape.affine_subst.end()) {
+                    const uint64_t av = (bits >> sub->second.atom_index) & 1;
+                    const uint64_t signed_av = sub->second.sign >= 0 ? av : (0 - av);
+                    // Constant `offset` in linear signature is `-offset` (since constant `1 = -all_ones`).
+                    return (signed_av - sub->second.offset) & mask;
+                }
+                Term shifted_inner;
+                unsigned shift_amt = 0;
+                if (MatchConstShiftLeft(term, shifted_inner, shift_amt)) {
+                    return ((uint64_t{ 1 } << shift_amt) * EvaluateLinear(shifted_inner, shape, bits, mask, memo))
+                        & mask;
                 }
                 const auto children = term.children();
                 switch (term.kind()) {
@@ -881,13 +1489,129 @@ namespace cobra {
                 return count;
             }
 
+            // Build a minimal pure bitwise term for a 0/1 truth table over `atoms` (size 1..3).
+            Term BuildBitwiseFromTable(
+                const std::vector< Term > &atoms, const std::vector< uint64_t > &table, const bitwuzla::Sort &sort
+            ) {
+                const size_t k = atoms.size();
+                if (k == 1) {
+                    const unsigned bits = static_cast< unsigned >((table[0] & 1) | ((table[1] & 1) << 1));
+                    switch (bits) {
+                        case 0: return terms_.mk_bv_zero(sort);
+                        case 1: return terms_.mk_term(Kind::BV_NOT, { atoms[0] });
+                        case 2: return atoms[0];
+                        default: return terms_.mk_bv_value_uint64(sort, Mask(static_cast< unsigned >(sort.bv_size())));
+                    }
+                }
+                if (k == 2) {
+                    const unsigned bits = static_cast< unsigned >(
+                        (table[0] & 1) | ((table[1] & 1) << 1) | ((table[2] & 1) << 2) | ((table[3] & 1) << 3)
+                    );
+                    const Term &a = atoms[0];
+                    const Term &b = atoms[1];
+                    const auto neg = [&](const Term &x) { return terms_.mk_term(Kind::BV_NOT, { x }); };
+                    switch (bits) {
+                        case 0x0: return terms_.mk_bv_zero(sort);
+                        case 0x1: return neg(terms_.mk_term(Kind::BV_OR, { a, b }));
+                        case 0x2: return terms_.mk_term(Kind::BV_AND, { a, neg(b) });
+                        case 0x3: return neg(b);
+                        case 0x4: return terms_.mk_term(Kind::BV_AND, { neg(a), b });
+                        case 0x5: return neg(a);
+                        case 0x6: return terms_.mk_term(Kind::BV_XOR, { a, b });
+                        case 0x7: return neg(terms_.mk_term(Kind::BV_AND, { a, b }));
+                        case 0x8: return terms_.mk_term(Kind::BV_AND, { a, b });
+                        case 0x9: return neg(terms_.mk_term(Kind::BV_XOR, { a, b }));
+                        case 0xA: return a;
+                        case 0xB: return terms_.mk_term(Kind::BV_OR, { a, neg(b) });
+                        case 0xC: return b;
+                        case 0xD: return terms_.mk_term(Kind::BV_OR, { neg(a), b });
+                        case 0xE: return terms_.mk_term(Kind::BV_OR, { a, b });
+                        default:  return terms_.mk_bv_value_uint64(sort, Mask(static_cast< unsigned >(sort.bv_size())));
+                    }
+                }
+                // k == 3: algebraic normal form (XOR of ANDs), folding constant 1 into BV_NOT.
+                std::vector< uint64_t > anf = table;
+                for (size_t bit = 0; bit < k; ++bit) {
+                    for (size_t subset = 0; subset < anf.size(); ++subset) {
+                        if ((subset >> bit) & 1) {
+                            anf[subset] ^= anf[subset ^ (size_t{ 1 } << bit)];
+                        }
+                    }
+                }
+                std::optional< Term > result;
+                for (size_t subset = 1; subset < anf.size(); ++subset) {
+                    if ((anf[subset] & 1) == 0) {
+                        continue;
+                    }
+                    std::optional< Term > prod;
+                    for (size_t pos = 0; pos < k; ++pos) {
+                        if ((subset >> pos) & 1) {
+                            prod = prod ? terms_.mk_term(Kind::BV_AND, { *prod, atoms[pos] }) : atoms[pos];
+                        }
+                    }
+                    result = result ? terms_.mk_term(Kind::BV_XOR, { *result, *prod }) : *prod;
+                }
+                if ((anf[0] & 1) != 0) {
+                    return result ? terms_.mk_term(Kind::BV_NOT, { *result })
+                                  : terms_.mk_bv_value_uint64(sort, Mask(static_cast< unsigned >(sort.bv_size())));
+                }
+                return result ? *result : terms_.mk_bv_zero(sort);
+            }
+
+            Term BuildConjunctionSum(
+                const std::vector< Term > &atoms, const std::vector< uint64_t > &coefficients,
+                const bitwuzla::Sort &sort, uint64_t mask
+            ) {
+                const size_t count = atoms.size();
+                std::optional< Term > pos;
+                std::optional< Term > neg;
+                const auto add_to = [&](std::optional< Term > &acc, const Term &t) {
+                    acc = acc ? terms_.mk_term(Kind::BV_ADD, { *acc, t }) : t;
+                };
+                for (size_t subset = 0; subset < coefficients.size(); ++subset) {
+                    const uint64_t coefficient = coefficients[subset];
+                    if (coefficient == 0) {
+                        continue;
+                    }
+                    std::optional< Term > product;
+                    for (size_t position = 0; position < count; ++position) {
+                        if ((subset >> position) & 1) {
+                            const Term &atom = atoms[position];
+                            product = product ? terms_.mk_term(Kind::BV_AND, { *product, atom }) : atom;
+                        }
+                    }
+                    if (!product) {
+                        add_to(pos, terms_.mk_bv_value_uint64(sort, (0 - coefficient) & mask));
+                    } else if (coefficient == 1) {
+                        add_to(pos, *product);
+                    } else if (coefficient == mask) {
+                        add_to(neg, *product);
+                    } else {
+                        add_to(
+                            pos,
+                            terms_.mk_term(
+                                Kind::BV_MUL, { terms_.mk_bv_value_uint64(sort, coefficient), *product }
+                            )
+                        );
+                    }
+                }
+                if (pos && neg) {
+                    return terms_.mk_term(Kind::BV_SUB, { *pos, *neg });
+                }
+                if (pos) {
+                    return *pos;
+                }
+                if (neg) {
+                    return terms_.mk_term(Kind::BV_NEG, { *neg });
+                }
+                return terms_.mk_bv_zero(sort);
+            }
+
             // Node `i` read as a linear MBA over at most three atoms - arithmetic
             // subterms the bitwise operators apply to, as `t` in
-            // `2 * (t & x) + (t ^ x)` - and rewritten from its signature in the
-            // conjunction basis, `sum c_S * AND(S)` with the empty AND all ones,
-            // when that is smaller: the candidate a sum of partial products
-            // hides. The linear MBA theorem makes the two equal whatever the
-            // atoms are; `Prove` still asks, with the atoms cut free.
+            // `2 * (t & x) + (t ^ x)` - and rewritten from its signature into a
+            // pure bitwise form when its signature is {0,1}-valued, or into the
+            // smaller of conjunction-sum vs complemented conjunction-sum `~g`.
             std::optional< Term > SynthesizeLinear(uint32_t i) {
                 const Node &node = nodes_[i];
                 if (node.width == 0) {
@@ -897,8 +1621,10 @@ namespace cobra {
                 if (rebuilt.is_const() || rebuilt.is_value()) {
                     return std::nullopt;
                 }
+                const uint64_t mask = Mask(node.width);
                 LinearShape shape;
                 AtomsOf(rebuilt, false, shape);
+                AlignAffineAtoms(shape, mask);
                 if (!shape.fits || shape.atoms.empty()
                     || (shape.atoms.size() == 1 && shape.atoms[0].id() == rebuilt.id()))
                 {
@@ -912,13 +1638,17 @@ namespace cobra {
                 std::unordered_set< uint64_t > seen;
                 const size_t before = OperationsAbove(rebuilt, shape, seen);
 
-                const uint64_t mask = Mask(node.width);
-                const size_t count  = shape.atoms.size();
-                std::vector< uint64_t > coefficients(size_t{ 1 } << count);
-                for (size_t bits = 0; bits < coefficients.size(); ++bits) {
+                const size_t count = shape.atoms.size();
+                std::vector< uint64_t > raw_eval(size_t{ 1 } << count);
+                bool pure_bitwise = true;
+                for (size_t bits = 0; bits < raw_eval.size(); ++bits) {
                     LinearValues values;
-                    coefficients[bits] = EvaluateLinear(rebuilt, shape, bits, mask, values);
+                    raw_eval[bits] = EvaluateLinear(rebuilt, shape, bits, mask, values);
+                    if (raw_eval[bits] > 1) {
+                        pure_bitwise = false;
+                    }
                 }
+                std::vector< uint64_t > coefficients = raw_eval;
                 for (size_t bit = 0; bit < count; ++bit) {
                     for (size_t bits = 0; bits < coefficients.size(); ++bits) {
                         if ((bits >> bit) & 1) {
@@ -958,35 +1688,32 @@ namespace cobra {
                 }
 
                 const auto sort = terms_.mk_bv_sort(node.width);
-                std::optional< Term > result;
-                for (size_t subset = 0; subset < coefficients.size(); ++subset) {
-                    const uint64_t coefficient = coefficients[subset];
-                    if (coefficient == 0) {
-                        continue;
+                Term candidate  = pure_bitwise
+                    ? BuildBitwiseFromTable(shape.atoms, raw_eval, sort)
+                    : BuildConjunctionSum(shape.atoms, coefficients, sort, mask);
+                if (!pure_bitwise && coefficients[0] == 1) {
+                    // Check `~g` where `g = -1 - f` (e.g., `(~v2 & v1) - (v2 & ~v1) - 1 == ~(v2 - v1)`).
+                    std::vector< uint64_t > neg_coeffs(coefficients.size(), 0);
+                    for (size_t subset = 0; subset < coefficients.size(); ++subset) {
+                        neg_coeffs[subset] = (0 - coefficients[subset]) & mask;
                     }
-                    std::optional< Term > product;
-                    for (size_t position = 0; position < count; ++position) {
-                        if ((subset >> position) & 1) {
-                            const Term &atom = shape.atoms[position];
-                            product = product ? terms_.mk_term(Kind::BV_AND, { *product, atom }) : atom;
-                        }
+                    neg_coeffs[0] = (neg_coeffs[0] + 1) & mask;
+                    const Term comp =
+                        terms_.mk_term(Kind::BV_NOT, { BuildConjunctionSum(shape.atoms, neg_coeffs, sort, mask) });
+                    std::unordered_set< uint64_t > s1;
+                    std::unordered_set< uint64_t > s2;
+                    if (OperationsAbove(comp, shape, s2) <= OperationsAbove(candidate, shape, s1)) {
+                        candidate = comp;
                     }
-                    const Term monomial = !product
-                        ? terms_.mk_bv_value_uint64(sort, (0 - coefficient) & mask)
-                        : coefficient == 1    ? *product
-                        : coefficient == mask ? terms_.mk_term(Kind::BV_NEG, { *product })
-                                              : terms_.mk_term(
-                                                    Kind::BV_MUL,
-                                                    { terms_.mk_bv_value_uint64(sort, coefficient), *product }
-                                                );
-                    result = result ? terms_.mk_term(Kind::BV_ADD, { *result, monomial }) : monomial;
                 }
-                const Term candidate = result ? *result : terms_.mk_bv_zero(sort);
+                candidate = Canonicalize(candidate);
                 std::unordered_set< uint64_t > seen_after;
-                if (OperationsAbove(candidate, shape, seen_after) >= before) {
+                const size_t after = OperationsAbove(candidate, shape, seen_after);
+                const bool drops_arith = pure_bitwise && Arithmetic(rebuilt);
+                if (after > before || (after == before && !drops_arith)) {
                     return std::nullopt;
                 }
-                linear_atoms_ = shape.atoms;
+                linear_atoms_ = shape.prove_atoms.empty() ? shape.atoms : shape.prove_atoms;
                 return candidate;
             }
 
@@ -1123,6 +1850,36 @@ namespace cobra {
                 };
                 const auto left  = atoms == nullptr ? gather(lhs) : std::unordered_set< uint64_t >{};
                 const auto right = atoms == nullptr ? gather(rhs) : std::unordered_set< uint64_t >{};
+                // When `rhs` is a constant (or shares no non-trivial subterms with `lhs`),
+                // also allow cutting maximal repeated non-leaf subterms inside `lhs`
+                // (e.g., `(~@def3 + v3) & (@def3 - v3) == 0` -> `(~t + v3) & (t - v3) == 0`).
+                std::unordered_set< uint64_t > repeated_in_lhs;
+                if (atoms == nullptr && rhs.is_value()) {
+                    std::unordered_map< uint64_t, unsigned > refs;
+                    std::unordered_set< uint64_t > visited;
+                    std::vector< Term > stack{ lhs };
+                    while (!stack.empty()) {
+                        Term term = stack.back();
+                        stack.pop_back();
+                        if (term.is_value() || term.is_const()) {
+                            continue;
+                        }
+                        if (!visited.insert(term.id()).second) {
+                            continue;
+                        }
+                        for (const auto &child : term.children()) {
+                            if (!child.is_value() && !child.is_const()) {
+                                ++refs[child.id()];
+                                stack.push_back(child);
+                            }
+                        }
+                    }
+                    for (const auto &[id, cnt] : refs) {
+                        if (cnt >= 2) {
+                            repeated_in_lhs.insert(id);
+                        }
+                    }
+                }
                 std::unordered_map< uint64_t, Term > cut;
                 const auto rebuild = [&](const Term &root) {
                     std::vector< std::pair< Term, bool > > stack{ { root, false } };
@@ -1140,7 +1897,8 @@ namespace cobra {
                             ? std::any_of(atoms->begin(), atoms->end(), [&](const Term &atom) {
                                   return atom.id() == term.id();
                               })
-                            : left.count(term.id()) != 0 && right.count(term.id()) != 0;
+                            : (left.count(term.id()) != 0 && right.count(term.id()) != 0)
+                                || repeated_in_lhs.contains(term.id());
                         if (free) {
                             cut.emplace(term.id(), terms_.mk_const(term.sort()));
                             continue;
@@ -1180,7 +1938,7 @@ namespace cobra {
                     options.set(bitwuzla::Option::PRODUCE_MODELS, models);
                     slot = std::make_unique< bitwuzla::Bitwuzla >(terms_, options);
                 }
-                LemmaTerminator terminator(deadline, settings_.stop);
+                LemmaTerminator terminator(deadline, settings_.stop, settings_.cancel);
                 slot->configure_terminator(&terminator);
                 slot->push(1);
                 slot->assert_formula(formula);
@@ -1192,10 +1950,6 @@ namespace cobra {
                     model_pushed_ = true;
                 } else {
                     slot->pop(1);
-                    if (answer == bitwuzla::Result::UNKNOWN) {
-                        // Reset after an interrupted solve so subsequent lemmas start fresh.
-                        slot.reset();
-                    }
                 }
                 return answer;
             }
@@ -1209,19 +1963,134 @@ namespace cobra {
                 }
             }
 
+            // Sound algebraic equivalence check via CoBRA's `ProveEqualByRingNormalForm`
+            // (sub-millisecond, zero SAT calls). Opaque subterms (e.g. `ITE`, `BV_ZERO_EXTEND`,
+            // non-constant shifts) are abstracted as shared free variables by `Term::id()`,
+            // making the check strictly stronger (100% sound in the UNSAT direction).
+            static bool ProveByRing(const Term &lhs, const Term &rhs) {
+                if (!lhs.sort().is_bv() || !rhs.sort().is_bv()) {
+                    return false;
+                }
+                const unsigned w = static_cast< unsigned >(lhs.sort().bv_size());
+                if (w == 0 || w > 64 || rhs.sort().bv_size() != w) {
+                    return false;
+                }
+                std::unordered_map< uint64_t, uint32_t > vars;
+                size_t budget = 256;
+                const auto var_for = [&](uint64_t id) -> std::unique_ptr< Expr > {
+                    auto [it, inserted] = vars.emplace(id, static_cast< uint32_t >(vars.size()));
+                    return Expr::Variable(it->second);
+                };
+                const auto lower = [&](auto &self, const Term &t) -> std::unique_ptr< Expr > {
+                    if (budget == 0) {
+                        return nullptr;
+                    }
+                    --budget;
+                    if (!t.sort().is_bv() || t.sort().bv_size() != w) {
+                        return var_for(t.id());
+                    }
+                    if (t.is_value()) {
+                        return Expr::Constant(ValueOf(t, w));
+                    }
+                    if (t.is_const()) {
+                        return var_for(t.id());
+                    }
+                    Term sh_inner;
+                    unsigned sh_amt = 0;
+                    if (MatchConstShiftLeft(t, sh_inner, sh_amt)) {
+                        auto inner = self(self, sh_inner);
+                        return inner ? Expr::Mul(std::move(inner), Expr::Constant(uint64_t{ 1 } << sh_amt))
+                                     : nullptr;
+                    }
+                    const auto ch = t.children();
+                    switch (t.kind()) {
+                        case Kind::BV_NOT: {
+                            auto a = self(self, ch[0]);
+                            return a ? Expr::BitwiseNot(std::move(a)) : nullptr;
+                        }
+                        case Kind::BV_NEG: {
+                            auto a = self(self, ch[0]);
+                            return a ? Expr::Negate(std::move(a)) : nullptr;
+                        }
+                        case Kind::BV_ADD: {
+                            auto acc = self(self, ch[0]);
+                            for (size_t k = 1; acc && k < ch.size(); ++k) {
+                                auto b = self(self, ch[k]);
+                                acc    = b ? Expr::Add(std::move(acc), std::move(b)) : nullptr;
+                            }
+                            return acc;
+                        }
+                        case Kind::BV_SUB: {
+                            auto a = self(self, ch[0]);
+                            auto b = a ? self(self, ch[1]) : nullptr;
+                            return (a && b) ? Expr::Add(std::move(a), Expr::Negate(std::move(b))) : nullptr;
+                        }
+                        case Kind::BV_MUL: {
+                            auto acc = self(self, ch[0]);
+                            for (size_t k = 1; acc && k < ch.size(); ++k) {
+                                auto b = self(self, ch[k]);
+                                acc    = b ? Expr::Mul(std::move(acc), std::move(b)) : nullptr;
+                            }
+                            return acc;
+                        }
+                        case Kind::BV_AND: {
+                            auto acc = self(self, ch[0]);
+                            for (size_t k = 1; acc && k < ch.size(); ++k) {
+                                auto b = self(self, ch[k]);
+                                acc    = b ? Expr::BitwiseAnd(std::move(acc), std::move(b)) : nullptr;
+                            }
+                            return acc;
+                        }
+                        case Kind::BV_OR: {
+                            auto acc = self(self, ch[0]);
+                            for (size_t k = 1; acc && k < ch.size(); ++k) {
+                                auto b = self(self, ch[k]);
+                                acc    = b ? Expr::BitwiseOr(std::move(acc), std::move(b)) : nullptr;
+                            }
+                            return acc;
+                        }
+                        case Kind::BV_XOR: {
+                            auto acc = self(self, ch[0]);
+                            for (size_t k = 1; acc && k < ch.size(); ++k) {
+                                auto b = self(self, ch[k]);
+                                acc    = b ? Expr::BitwiseXor(std::move(acc), std::move(b)) : nullptr;
+                            }
+                            return acc;
+                        }
+                        case Kind::BV_SHR: {
+                            if (ch.size() == 2 && ch[1].is_value()) {
+                                const uint64_t k = ValueOf(ch[1], w);
+                                if (k < w) {
+                                    auto a = self(self, ch[0]);
+                                    return a ? Expr::LogicalShr(std::move(a), static_cast< uint32_t >(k)) : nullptr;
+                                }
+                            }
+                            return var_for(t.id());
+                        }
+                        default:
+                            return var_for(t.id());
+                    }
+                };
+                auto le = lower(lower, lhs);
+                auto re = le ? lower(lower, rhs) : nullptr;
+                if (!le || !re) {
+                    return false;
+                }
+                return ProveEqualByRingNormalForm(*le, *re, w);
+            }
+
             // A linear candidate is only ever asked with its atoms cut free: that
             // is the whole claim, and small, so what it cannot settle quickly is
             // not worth the rest of the budget.
             bitwuzla::Result Prove(const Term &lhs, const Term &rhs, bool linear) {
                 const Term full = terms_.mk_term(Kind::DISTINCT, { lhs, rhs });
                 if (linear) {
-                    // The claim is about the atoms the candidate was read over,
-                    // as free variables, and those alone: cutting every term the
-                    // two sides share would also cut a bitwise function of the
-                    // atoms the candidate happens to spell the way the tree does
-                    // - `a & b` in `3 * (a & b) + (a ^ b)` against
-                    // `a + b + (a & b)` - and the claim is false with it free.
                     const Term over_atoms = Generalized(lhs, rhs, &linear_atoms_);
+                    const auto oa_ch      = over_atoms.children();
+                    if (oa_ch.size() == 2 && ProveByRing(oa_ch[0], oa_ch[1])) {
+                        ++counters_.generalized;
+                        return bitwuzla::Result::UNSAT;
+                    }
                     const auto answer =
                         Ask(over_atoms, std::min(settings_.deadline, Clock::now() + kLinearBudget), false, nullptr);
                     if (answer == bitwuzla::Result::UNSAT) {
@@ -1231,6 +2100,11 @@ namespace cobra {
                     return bitwuzla::Result::UNKNOWN;
                 }
                 const Term general = Generalized(lhs, rhs);
+                const auto g_ch    = general.children();
+                if (g_ch.size() == 2 && ProveByRing(g_ch[0], g_ch[1])) {
+                    ++counters_.generalized;
+                    return bitwuzla::Result::UNSAT;
+                }
                 if (general.id() != full.id()) {
                     const auto answer =
                         Ask(general, std::min(settings_.deadline, Clock::now() + kGeneralizedBudget), false, nullptr);
@@ -1244,7 +2118,9 @@ namespace cobra {
                 }
                 const bool models = counterexamples_ < kMaxCounterexamples;
                 bitwuzla::Bitwuzla *solver = nullptr;
-                const auto answer          = Ask(full, settings_.deadline, models, &solver);
+                const auto lemma_deadline  =
+                    std::min(settings_.deadline, Clock::now() + std::chrono::milliseconds(30));
+                const auto answer          = Ask(full, lemma_deadline, models, &solver);
                 if (answer == bitwuzla::Result::SAT && models && solver != nullptr) {
                     AddCounterexample(*solver);
                 }
@@ -1261,6 +2137,8 @@ namespace cobra {
             std::vector< Term > rebuilt_;
             // The atoms the last linear candidate was read over (`Prove`).
             std::vector< Term > linear_atoms_;
+            std::vector< uint32_t > shift1_nodes_;
+            std::unordered_map< uint64_t, std::vector< uint32_t > > shift1_by_arg_;
             std::unordered_map< uint64_t, std::optional< std::vector< uint32_t > > > support_;
             std::unordered_map< uint64_t, bool > arithmetic_;
             std::unique_ptr< bitwuzla::Bitwuzla > solver_check_;

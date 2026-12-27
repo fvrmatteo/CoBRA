@@ -102,6 +102,7 @@ namespace cobra {
         std::optional< Evaluator > original_eval;
         std::vector< std::string > original_vars;
         std::vector< uint64_t > source_sig;
+        std::optional< GroupId > parent_group_id;
     };
 
     using ContinuationData = std::variant<

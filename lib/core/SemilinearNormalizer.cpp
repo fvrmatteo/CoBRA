@@ -233,12 +233,16 @@ namespace cobra {
             const uint64_t kStructHash = StructuralHash(expr);
 
             // Fast path: if structural hash matches an existing atom with the same
-            // support, structurally identical subtrees are semantically identical —
+            // support AND structural equality (guarding against 64-bit hash collisions),
             // skip truth-table computation entirely.
             auto hash_it = ctx.hash_cache.find(kStructHash);
             if (hash_it != ctx.hash_cache.end()) {
                 const auto &existing = ctx.atom_table[hash_it->second];
-                if (existing.key.support == support) { return hash_it->second; }
+                if (existing.key.support == support && existing.original_subtree != nullptr
+                    && ExprStructurallyEqual(*existing.original_subtree, expr))
+                {
+                    return hash_it->second;
+                }
             }
 
             auto tt = ComputeAtomTruthTable(expr, support, ctx.bitwidth);
@@ -269,6 +273,41 @@ namespace cobra {
             return atom_id;
         }
 
+        // Exact parity extraction of a semilinear arithmetic expression modulo 2:
+        // returns a purely bitwise expression equal to `expr & 1` when every term
+        // is linear in bitwise atoms and constants, or nullptr otherwise.
+        std::unique_ptr< Expr > TryReduceLowBitParity(const Expr &expr, uint32_t bitwidth) {
+            if (!HasVariable(expr)) {
+                return Expr::Constant(EvalConstantExpr(expr, bitwidth) & 1ULL);
+            }
+            if (IsPurelyBitwise(expr)) {
+                return Expr::BitwiseAnd(CloneExpr(expr), Expr::Constant(1));
+            }
+            switch (expr.kind) {
+                case Expr::Kind::kAdd: {
+                    auto l = TryReduceLowBitParity(*expr.children[0], bitwidth);
+                    auto r = TryReduceLowBitParity(*expr.children[1], bitwidth);
+                    if (!l || !r) { return nullptr; }
+                    if (l->kind == Expr::Kind::kConstant && l->constant_val == 0) { return r; }
+                    if (r->kind == Expr::Kind::kConstant && r->constant_val == 0) { return l; }
+                    return Expr::BitwiseXor(std::move(l), std::move(r));
+                }
+                case Expr::Kind::kNeg:
+                    return TryReduceLowBitParity(*expr.children[0], bitwidth);
+                case Expr::Kind::kMul: {
+                    for (size_t side = 0; side < 2; ++side) {
+                        if (HasVariable(*expr.children[side])) { continue; }
+                        const uint64_t c = EvalConstantExpr(*expr.children[side], bitwidth);
+                        if ((c & 1ULL) == 0) { return Expr::Constant(0); }
+                        return TryReduceLowBitParity(*expr.children[1 - side], bitwidth);
+                    }
+                    return nullptr;
+                }
+                default:
+                    return nullptr;
+            }
+        }
+
         CollectResult CollectTerms(CollectCtx &ctx, const Expr &expr, uint64_t coeff) {
             coeff &= ctx.mask;
             if (coeff == 0) { return { .constant = 0, .terms = {} }; }
@@ -276,40 +315,60 @@ namespace cobra {
             // Lower XOR/OR with a constant operand to AND-basis:
             //   a ^ c  =  a + c - 2*(a & c)
             //   a | c  =  a + c - (a & c)
+            // Also handles low-bit (`c == 1`) perturbations on linear arithmetic `a`
+            // by reducing `a & 1` to its exact purely-bitwise parity atom.
             if ((expr.kind == Expr::Kind::kXor || expr.kind == Expr::Kind::kOr)
-                && IsPurelyBitwise(expr) && HasVariable(expr))
+                && HasVariable(expr))
             {
                 const bool kLhsConst = !HasVariable(*expr.children[0]);
                 const bool kRhsConst = !HasVariable(*expr.children[1]);
                 if (kLhsConst || kRhsConst) {
                     const auto &const_child = kLhsConst ? *expr.children[0] : *expr.children[1];
                     const auto &var_child   = kLhsConst ? *expr.children[1] : *expr.children[0];
+                    const uint64_t kC       = EvalConstantExpr(const_child, ctx.bitwidth);
+                    const bool pure_bw      = IsPurelyBitwise(expr);
+                    std::unique_ptr< Expr > and_expr;
+                    if (pure_bw) {
+                        and_expr = Expr::BitwiseAnd(CloneExpr(var_child), Expr::Constant(kC));
+                    } else if (kC == 1) {
+                        and_expr = TryReduceLowBitParity(var_child, ctx.bitwidth);
+                    }
+                    if (and_expr) {
+                        // +a with current coefficient
+                        auto var_result = CollectTerms(ctx, var_child, coeff);
 
-                    const uint64_t kC = EvalConstantExpr(const_child, ctx.bitwidth);
+                        // +c * coeff
+                        var_result.constant = (var_result.constant + (coeff * kC)) & ctx.mask;
 
-                    // +a with current coefficient
-                    auto var_result = CollectTerms(ctx, var_child, coeff);
+                        // -(n * coeff) * (a & c), where n=2 for XOR, n=1 for OR
+                        // Process through CollectTerms (not RegisterAtom) so that
+                        // further lowerings (e.g. (~a)&c) fire on the first pass,
+                        // keeping the normalize→reconstruct→re-normalize round-trip
+                        // idempotent.
+                        uint64_t and_coeff = (expr.kind == Expr::Kind::kXor)
+                            ? ModNeg((2 * coeff) & ctx.mask, ctx.bitwidth)
+                            : ModNeg(coeff, ctx.bitwidth);
+                        auto and_result    = CollectTerms(ctx, *and_expr, and_coeff);
+                        var_result.constant =
+                            (var_result.constant + and_result.constant) & ctx.mask;
+                        var_result.terms.insert(
+                            var_result.terms.end(), and_result.terms.begin(), and_result.terms.end()
+                        );
 
-                    // +c * coeff
-                    var_result.constant = (var_result.constant + (coeff * kC)) & ctx.mask;
+                        return var_result;
+                    }
+                }
+            }
 
-                    // -(n * coeff) * (a & c), where n=2 for XOR, n=1 for OR
-                    // Process through CollectTerms (not RegisterAtom) so that
-                    // further lowerings (e.g. (~a)&c) fire on the first pass,
-                    // keeping the normalize→reconstruct→re-normalize round-trip
-                    // idempotent.
-                    auto and_expr = Expr::BitwiseAnd(CloneExpr(var_child), Expr::Constant(kC));
-                    uint64_t and_coeff = (expr.kind == Expr::Kind::kXor)
-                        ? ModNeg((2 * coeff) & ctx.mask, ctx.bitwidth)
-                        : ModNeg(coeff, ctx.bitwidth);
-                    auto and_result    = CollectTerms(ctx, *and_expr, and_coeff);
-                    var_result.constant =
-                        (var_result.constant + and_result.constant) & ctx.mask;
-                    var_result.terms.insert(
-                        var_result.terms.end(), and_result.terms.begin(), and_result.terms.end()
-                    );
-
-                    return var_result;
+            // Reduce `a & 1` on linear arithmetic `a` to its purely-bitwise parity atom.
+            if (expr.kind == Expr::Kind::kAnd && !IsPurelyBitwise(expr) && HasVariable(expr)) {
+                for (size_t side = 0; side < 2; ++side) {
+                    if (HasVariable(*expr.children[side])) { continue; }
+                    if (EvalConstantExpr(*expr.children[side], ctx.bitwidth) == 1) {
+                        if (auto parity = TryReduceLowBitParity(*expr.children[1 - side], ctx.bitwidth)) {
+                            return CollectTerms(ctx, *parity, coeff);
+                        }
+                    }
                 }
             }
 

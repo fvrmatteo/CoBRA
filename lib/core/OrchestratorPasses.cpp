@@ -973,7 +973,8 @@ namespace cobra {
         cont.original_var_count = skel->original_var_count;
         cont.original_vars =
             skel->original_ctx.vars.empty() ? ctx.original_vars : skel->original_ctx.vars;
-        cont.source_sig = skel->source_sig;
+        cont.source_sig      = skel->source_sig;
+        cont.parent_group_id = item.group_id;
         if (skel->original_ctx.evaluator.has_value()) {
             cont.original_eval = *skel->original_ctx.evaluator;
         } else if (ctx.evaluator.has_value()) {

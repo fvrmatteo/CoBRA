@@ -177,6 +177,11 @@ namespace cobra {
         // root looks like.
         uint32_t node_limit = 0;
 
+        // True when this cut originated from wide-root cutting (`wide_cut_nodes`),
+        // which steps `node_limit` incrementally rather than using the targeted
+        // structural recut rungs.
+        bool from_wide_root = false;
+
         // Instructions in the collected tree, sharing and all. This is the IR
         // that was read to build `expr`, so it is what a rewrite is measured
         // against under `MbaCostModel::kTreeInstructions`.
@@ -522,7 +527,8 @@ namespace cobra {
     std::vector< MBACandidate > DetectMbaCandidates(
         llvm::Function &f, uint32_t min_ast_size, uint32_t max_vars, uint64_t options_tag,
         MbaCostModel cost_model = MbaCostModel::kTreeInstructions, uint32_t max_tree_nodes = 0,
-        const DemandedMaskFn &demanded = {}, bool read_conditions = false, uint32_t wide_cut_nodes = 0
+        const DemandedMaskFn &demanded = {}, bool read_conditions = false, uint32_t wide_cut_nodes = 0,
+        const llvm::SmallPtrSetImpl< const llvm::BasicBlock * > *active_blocks = nullptr
     );
 
     // Candidates for `inner_roots`, to be used once the tree enclosing them has

@@ -265,9 +265,21 @@ namespace cobra {
                         info.flags |= kSfHasArithOverBitwise;
                     }
 
-                    // Add does not participate in Mul chains
-                    info.var_mask       = 0;
-                    info.max_var_degree = 0;
+                    // Preserve variable mask and degree through Add so factored
+                    // polynomials like `(x + y)^2` and `x * (x + 1)` keep exact
+                    // degree tracking for MultivarPolyRecovery / SingletonPower.
+                    // If either side lost variable identity (e.g. via a bitwise
+                    // op), keep the sum indeterminate so Mul does not misclassify
+                    // mixed terms as a singleton power.
+                    const bool lhs_indet = lhs.has_var_dep && lhs.var_mask == 0;
+                    const bool rhs_indet = rhs.has_var_dep && rhs.var_mask == 0;
+                    if (lhs_indet || rhs_indet) {
+                        info.var_mask       = 0;
+                        info.max_var_degree = 0;
+                    } else {
+                        info.var_mask       = lhs.var_mask | rhs.var_mask;
+                        info.max_var_degree = std::max(lhs.max_var_degree, rhs.max_var_degree);
+                    }
 
                     return info;
                 }

@@ -210,47 +210,50 @@ namespace cobra {
             uint32_t first_preorder;
         };
 
-        // Returns the subtree node count via post-order summation,
-        // eliminating per-node CountNodes calls (was O(n^2)). A hash-bucket
-        // hit is decided by structural equality.
-        uint32_t CollectNonLeafSubtrees(
+        // Returns `(subtree_size, structural_hash)` via a single bottom-up pass,
+        // eliminating both O(n^2) CountNodes and O(n^2) recursive std::hash<Expr>.
+        std::pair< uint32_t, size_t > CollectNonLeafSubtrees(
             const Expr &node, uint32_t &preorder_counter,
             std::unordered_map< size_t, std::vector< size_t > > &by_hash,
             std::vector< RepeatEntry > &entries
         ) {
             const uint32_t my_order = preorder_counter++;
             uint32_t subtree_size   = 1;
+            size_t h                = std::hash< int >{}(static_cast< int >(node.kind));
+            h = detail::hash_combine(h, std::hash< uint64_t >{}(node.constant_val));
+            h = detail::hash_combine(h, std::hash< uint32_t >{}(node.var_index));
             for (const auto &child : node.children) {
-                subtree_size +=
+                const auto [csize, chash] =
                     CollectNonLeafSubtrees(*child, preorder_counter, by_hash, entries);
+                subtree_size += csize;
+                h = detail::hash_combine(h, chash);
             }
 
             const bool kIsLeaf =
                 (node.kind == Expr::Kind::kConstant || node.kind == Expr::Kind::kVariable);
-            if (kIsLeaf) { return subtree_size; }
+            if (kIsLeaf) { return { subtree_size, h }; }
 
-            const size_t kHash = std::hash< Expr >{}(node);
-            auto hit           = by_hash.find(kHash);
+            auto hit = by_hash.find(h);
             if (hit != by_hash.end()) {
                 for (size_t idx : hit->second) {
                     if (ExprStructurallyEqual(*entries[idx].first_occurrence, node)) {
                         entries[idx].count++;
-                        return subtree_size;
+                        return { subtree_size, h };
                     }
                 }
             }
 
-            by_hash[kHash].push_back(entries.size());
+            by_hash[h].push_back(entries.size());
             entries.push_back(
                 RepeatEntry{
-                    .hash             = kHash,
+                    .hash             = h,
                     .first_occurrence = &node,
                     .count            = 1,
                     .size             = subtree_size,
                     .first_preorder   = my_order,
                 }
             );
-            return subtree_size;
+            return { subtree_size, h };
         }
 
         bool IsAncestorOf(const Expr *ancestor, const Expr *descendant) {
@@ -310,9 +313,11 @@ namespace cobra {
         // Deduplicate by structural hash + structural equality.
         auto atoms = DeduplicateAtoms(candidates, original_var_count);
 
-        // Check max_vars limit.
+        // Check max_vars limit (cap lifted outer spaces at 8 variables so
+        // 2^outer_vars signature construction never explodes).
+        const uint32_t lift_max_vars = std::min< uint32_t >(ctx.opts.max_vars, 8U);
         auto total_vars = original_var_count + static_cast< uint32_t >(atoms.size());
-        if (total_vars > ctx.opts.max_vars) {
+        if (total_vars > lift_max_vars) {
             return Ok(
                 PassResult{
                     .decision    = PassDecision::kBlocked,
@@ -401,6 +406,10 @@ namespace cobra {
         skel_item.depth       = item.depth;
         skel_item.rewrite_gen = item.rewrite_gen;
         skel_item.history     = item.history;
+        if (item.group_id.has_value()) {
+            AcquireHandle(ctx.competition_groups, *item.group_id);
+            skel_item.group_id = item.group_id;
+        }
 
         PassResult result;
         result.decision    = PassDecision::kAdvance;
@@ -460,9 +469,11 @@ namespace cobra {
             return a->count > b->count;
         });
 
-        // Greedy non-overlapping selection, bounded by variable budget.
-        auto var_budget = ctx.opts.max_vars > original_var_count
-            ? ctx.opts.max_vars - original_var_count
+        // Greedy non-overlapping selection, bounded by variable budget
+        // (capped at 8 outer vars to avoid 2^N signature blowups).
+        const uint32_t lift_max_vars = std::min< uint32_t >(ctx.opts.max_vars, 8U);
+        auto var_budget = lift_max_vars > original_var_count
+            ? lift_max_vars - original_var_count
             : 0U;
 
         std::vector< const RepeatEntry * > selected;
@@ -561,6 +572,10 @@ namespace cobra {
         skel_item.depth       = item.depth;
         skel_item.rewrite_gen = item.rewrite_gen;
         skel_item.history     = item.history;
+        if (item.group_id.has_value()) {
+            AcquireHandle(ctx.competition_groups, *item.group_id);
+            skel_item.group_id = item.group_id;
+        }
 
         PassResult result;
         result.decision    = PassDecision::kAdvance;

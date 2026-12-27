@@ -5,7 +5,12 @@
 
 #include <cstdint>
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/PassManager.h"
+
+namespace llvm {
+    class BasicBlock;
+}
 
 namespace cobra {
 
@@ -416,6 +421,12 @@ namespace cobra {
         Z3VerificationSettings z3_settings;
         TechniqueFamily enabled_families = TechniqueFamily::kAll;
         MbaCostModel cost_model          = MbaCostModel::kTreeInstructions;
+
+        // Optional dirty-region scope filter (`ScopePolicy::DirtyRegions`): when
+        // non-null, only candidate roots, comparisons, and selects in blocks belonging
+        // to `*active_blocks` are examined. Leaves and sub-expressions in settled
+        // dominating blocks are still read transparently. Not part of OptionsTag.
+        const llvm::SmallPtrSetImpl< const llvm::BasicBlock * > *active_blocks = nullptr;
     };
 
     class CobraPass : public llvm::PassInfoMixin< CobraPass >

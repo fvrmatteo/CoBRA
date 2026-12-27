@@ -221,11 +221,25 @@ namespace cobra {
             ir.terms = std::move(kept);
         }
 
-        // Simplify each atom's expression tree (algebraic identities)
+        // Simplify each atom's expression tree (algebraic identities) and keep
+        // `info.key` (`support` + `truth_table`) in sync when the tree changes.
         for (auto &info : ir.atom_table) {
             if (info.original_subtree) {
+                const uint64_t old_hash = info.structural_hash;
                 info.original_subtree =
                     SimplifyAtom(std::move(info.original_subtree), ir.bitwidth);
+                info.structural_hash = StructuralHash(*info.original_subtree);
+                if (info.structural_hash != old_hash) {
+                    std::vector< GlobalVarIdx > support;
+                    CollectVariables(*info.original_subtree, support);
+                    std::sort(support.begin(), support.end());
+                    support.erase(std::unique(support.begin(), support.end()), support.end());
+                    if (support.size() <= 10) {
+                        info.key.truth_table =
+                            ComputeAtomTruthTable(*info.original_subtree, support, ir.bitwidth);
+                        info.key.support = std::move(support);
+                    }
+                }
             }
         }
     }

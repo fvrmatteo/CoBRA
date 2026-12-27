@@ -67,6 +67,43 @@ namespace cobra {
             return a.first < b.first;
         });
 
+        // Univariate Horner form: `c_0 + x * (c_1 + x * (c_2 + ...))` cuts O(d^2)
+        // multiplications to d when degree >= 2 has >= 2 nonzero non-constant terms.
+        if (n == 1 && sorted.size() >= 2) {
+            uint8_t max_deg = 0;
+            size_t nonzero_pos_deg = 0;
+            for (const auto &[tuple, coeff] : sorted) {
+                uint8_t exps[kMaxPolyVars];
+                tuple.ToExponents(exps, 1);
+                if (exps[0] > 0) {
+                    max_deg = std::max(max_deg, exps[0]);
+                    ++nonzero_pos_deg;
+                }
+            }
+            if (max_deg >= 2 && nonzero_pos_deg >= 2) {
+                std::vector< uint64_t > dense(static_cast< size_t >(max_deg) + 1, 0);
+                for (const auto &[tuple, coeff] : sorted) {
+                    uint8_t exps[kMaxPolyVars];
+                    tuple.ToExponents(exps, 1);
+                    dense[exps[0]] = coeff;
+                }
+                std::unique_ptr< Expr > acc = Expr::Constant(dense[max_deg]);
+                for (int d = static_cast< int >(max_deg) - 1; d >= 0; --d) {
+                    if (acc->kind == Expr::Kind::kConstant) {
+                        acc = ApplyCoefficient(Expr::Variable(0), acc->constant_val, w);
+                    } else {
+                        acc = Expr::Mul(Expr::Variable(0), std::move(acc));
+                    }
+                    if (dense[static_cast< size_t >(d)] != 0) {
+                        acc = Expr::Add(
+                            std::move(acc), Expr::Constant(dense[static_cast< size_t >(d)])
+                        );
+                    }
+                }
+                return Ok(std::move(acc));
+            }
+        }
+
         // Step 3: Build Expr for each monomial term
         std::vector< std::unique_ptr< Expr > > term_exprs;
         for (const auto &[tuple, coeff] : sorted) {

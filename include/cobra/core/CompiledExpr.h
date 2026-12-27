@@ -30,4 +30,12 @@ namespace cobra {
         std::vector< uint64_t > &stack
     );
 
+    // 8-lane SIMD-friendly batch evaluation. `var_lanes` is laid out in SoA order:
+    // lane `k` (0..7) of variable `v` is at `var_lanes[v * 8 + k]`. `stack8` is
+    // resized to at least `compiled.stack_size * 8` elements and reused across calls.
+    void EvalCompiledExprBatch8(
+        const CompiledExpr &compiled, const uint64_t *var_lanes,
+        uint64_t out[8], std::vector< uint64_t > &stack8
+    );
+
 } // namespace cobra

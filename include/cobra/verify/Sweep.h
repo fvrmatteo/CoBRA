@@ -17,7 +17,9 @@ namespace cobra {
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // ...or once this is set: the other side of a race has answered.
         const std::atomic< bool > *stop = nullptr;
-        uint64_t rewrite_level          = 2;
+        // ...or once an external caller cancels the run (e.g. Speculation::Drain).
+        const std::atomic< bool > *cancel = nullptr;
+        uint64_t rewrite_level            = 2;
     };
 
     struct SweepCounters

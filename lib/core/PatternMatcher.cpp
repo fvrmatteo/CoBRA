@@ -1,5 +1,6 @@
 #include "cobra/core/PatternMatcher.h"
 #include "cobra/core/BitWidth.h"
+#include "cobra/core/CompiledExpr.h"
 #include "cobra/core/Expr.h"
 #include "cobra/core/ExprCost.h"
 #include "cobra/core/ExprUtils.h"
@@ -7,6 +8,7 @@
 #include "cobra/core/SignatureChecker.h"
 #include "cobra/core/SignatureEval.h"
 #include "cobra/core/Trace.h"
+#include <absl/container/flat_hash_map.h>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -79,7 +81,16 @@ namespace cobra {
             return result ? std::move(result) : Expr::Constant(0);
         }
 
-        std::vector< TwoVarBasisPattern > BuildTwoVarBasisPatterns(uint32_t bitwidth) {
+        const std::vector< TwoVarBasisPattern > &BuildTwoVarBasisPatterns(uint32_t bitwidth) {
+            struct Cache
+            {
+                std::vector< TwoVarBasisPattern > patterns[65];
+                bool built[65]{};
+            };
+            static thread_local Cache cache;
+            const uint32_t idx = bitwidth <= 64 ? bitwidth : 64;
+            if (cache.built[idx]) { return cache.patterns[idx]; }
+
             std::vector< TwoVarBasisPattern > patterns;
             patterns.reserve(14);
             for (uint8_t key = 1; key < 0xF; ++key) {
@@ -93,15 +104,18 @@ namespace cobra {
                     }
                 );
             }
-            return patterns;
+            cache.patterns[idx] = std::move(patterns);
+            cache.built[idx]    = true;
+            return cache.patterns[idx];
         }
 
         std::optional< std::unique_ptr< Expr > > TrySimplifyTwoVarPatternSum(
             const Expr &expr, const std::vector< uint64_t > &sig, uint32_t bitwidth,
             const ExprCost &baseline_cost
         ) {
+            if (baseline_cost.weighted_size < 4) { return std::nullopt; }
             const auto coeff_candidates = BuildCoefficientCandidates(sig, bitwidth);
-            const auto basis_patterns   = BuildTwoVarBasisPatterns(bitwidth);
+            const auto &basis_patterns  = BuildTwoVarBasisPatterns(bitwidth);
 
             std::optional< std::unique_ptr< Expr > > best;
             auto best_cost = baseline_cost;
@@ -172,12 +186,19 @@ namespace cobra {
         std::optional< std::unique_ptr< Expr > > TryRecoverUnaryMaskedXor(
             const Expr &expr, uint32_t bitwidth, const ExprCost &baseline_cost
         ) {
-            const uint64_t kConstant = EvalExpr(expr, { 0 }, bitwidth);
+            if (baseline_cost.weighted_size < 3 || !HasNonleafBitwise(expr)) {
+                return std::nullopt;
+            }
+            const auto compiled = CompileExpr(expr, bitwidth);
+            std::vector< uint64_t > stack(compiled.stack_size);
+            std::vector< uint64_t > input(1, 0);
+            const uint64_t kConstant = EvalCompiledExpr(compiled, input, stack);
             uint64_t mask            = 0;
 
             for (uint32_t bit = 0; bit < bitwidth; ++bit) {
                 const uint64_t kBasis = uint64_t{ 1 } << bit;
-                const uint64_t kValue = EvalExpr(expr, { kBasis }, bitwidth);
+                input[0]              = kBasis;
+                const uint64_t kValue = EvalCompiledExpr(compiled, input, stack);
                 if (kValue == kConstant) { continue; }
                 if (kValue != (kConstant ^ kBasis)) { return std::nullopt; }
                 mask |= kBasis;
@@ -266,13 +287,18 @@ namespace cobra {
 
         std::optional< std::unique_ptr< Expr > >
         Match1var(const std::vector< uint64_t > &sig, uint32_t bitwidth) {
+            const uint64_t kMask = Bitmask(bitwidth);
             if (sig[0] == 0 && sig[1] == 1) { return Expr::Variable(0); }
             if (sig[0] == 0 && sig[1] != 0) {
-                return Expr::Mul(Expr::Constant(sig[1]), Expr::Variable(0));
+                return ApplyCoefficient(Expr::Variable(0), sig[1], bitwidth);
             }
             const uint64_t a = ModSub(sig[1], sig[0], bitwidth);
             if (a != 0) {
-                auto term = Expr::Mul(Expr::Constant(a), Expr::Variable(0));
+                // -x - 1 == ~x (cost 2 instead of (-1) + (-1)*x at cost 5).
+                if (a == kMask && sig[0] == kMask) {
+                    return Expr::BitwiseNot(Expr::Variable(0));
+                }
+                auto term = ApplyCoefficient(Expr::Variable(0), a, bitwidth);
                 return Expr::Add(Expr::Constant(sig[0]), std::move(term));
             }
             return std::nullopt;
@@ -1669,7 +1695,7 @@ namespace cobra {
         class SubtreeMemo
         {
           public:
-            using Ids = std::unordered_map< const Expr *, uint32_t >;
+            using Ids = absl::flat_hash_map< const Expr *, uint32_t >;
 
             // The id of `expr`, recording the id of every node under it.
             uint32_t Intern(const Expr &expr, uint32_t bitwidth, Ids &ids) {
@@ -1731,7 +1757,7 @@ namespace cobra {
                 std::unique_ptr< Expr > rewrite;
             };
 
-            std::unordered_map< SubtreeShape, uint32_t, SubtreeShapeHash > shapes_;
+            absl::flat_hash_map< SubtreeShape, uint32_t, SubtreeShapeHash > shapes_;
             std::vector< Result > results_;
             size_t stored_nodes_ = 0;
         };

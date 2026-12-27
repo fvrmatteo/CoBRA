@@ -35,8 +35,8 @@ namespace cobra {
     inline uint64_t ModNot(uint64_t a, uint32_t bitwidth) { return (~a) & Bitmask(bitwidth); }
 
     inline uint64_t ModShr(uint64_t a, uint64_t k, uint32_t bitwidth) {
-        if (k >= 64) { return 0; }
-        return (a >> k) & Bitmask(bitwidth);
+        if (bitwidth == 0 || k >= bitwidth) { return 0; }
+        return (a & Bitmask(bitwidth)) >> k;
     }
 
     // Reinterprets the low `bitwidth` bits of `a` as a signed value. Operands

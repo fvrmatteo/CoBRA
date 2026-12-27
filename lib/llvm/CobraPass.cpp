@@ -69,6 +69,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -91,6 +92,16 @@ STATISTIC(NumOutcomeCacheHits, "Number of candidates served from the outcome cac
 namespace cobra {
 
     namespace {
+
+        struct AtomicMinFloor
+        {
+            std::atomic< uint32_t > value{ UINT32_MAX };
+            AtomicMinFloor() = default;
+            AtomicMinFloor(const AtomicMinFloor &other)
+                : value(other.value.load(std::memory_order_relaxed)) {}
+            AtomicMinFloor(AtomicMinFloor &&other) noexcept
+                : value(other.value.load(std::memory_order_relaxed)) {}
+        };
 
         // What solving a candidate produced: either a replacement expression
         // that cleared the cost gate, or nothing.
@@ -133,6 +144,10 @@ namespace cobra {
             // that turns it down hands the tree to the other readings
             // (`VerifyCandidateOrOrdinary`).
             bool affine_reading = false;
+            // Observed minimum IR operator count (emitted + reused - leaf casts)
+            // for standard full-width reconstructions of `expr`. Used under
+            // `kTreeInstructions` to skip doomed over-budget IR rebuilds.
+            mutable AtomicMinFloor observed_min_ops{};
         };
 
         // Which bits of a value its readers look at, as LLVM's demanded-bits
@@ -1106,8 +1121,8 @@ namespace cobra {
 
         uint64_t StableHash(std::string_view text) {
             uint64_t hash = 0xCBF29CE484222325ULL;
-            for (const unsigned char c : text) {
-                hash = (hash ^ c) * 0x100000001B3ULL;
+            for (const char ch : text) {
+                hash = (hash ^ static_cast< unsigned char >(ch)) * 0x100000001B3ULL;
             }
             return hash;
         }
@@ -1131,21 +1146,21 @@ namespace cobra {
                   | (static_cast< uint64_t >(options.z3_settings.sweep ? 1U : 0U) << 24)
                   | (static_cast< uint64_t >(options.z3_verify ? 1U : 0U) << 25));
             h.Mix(static_cast< uint64_t >(options.enabled_families));
+            // Only flags that actually alter solving or verification belong in
+            // CandidateKey; detection/reconstruction-only flags (read_conditions,
+            // cut_wide_roots, shared_cut_wide_roots, dominating_cut_wide_roots,
+            // narrow_wide_products, read_narrow_roots_wide, two_valued_selects,
+            // unblock_shared_values, read_bit_intrinsics) do not change the
+            // candidate outcome and excluding them preserves cache hits across
+            // walk -> final CoBRA passes.
             const uint64_t flags =
                 (uint64_t{ options.boolean_variables } << 0)
-                | (uint64_t{ options.read_conditions } << 1)
-                | (uint64_t{ options.cut_wide_roots } << 2)
-                | (uint64_t{ options.shared_cut_wide_roots } << 3)
-                | (uint64_t{ options.dominating_cut_wide_roots } << 4)
-                | (uint64_t{ options.narrow_wide_products } << 5)
-                | (uint64_t{ options.subterm_reading } << 6)
-                | (uint64_t{ options.affine_reading } << 7)
-                | (uint64_t{ options.read_narrow_roots_wide } << 8)
-                | (uint64_t{ options.two_valued_selects } << 9)
-                | (uint64_t{ options.unblock_shared_values } << 10)
-                | (uint64_t{ options.read_bit_intrinsics } << 11)
-                | (uint64_t{ cand.node_limit == kBooleanCutLimit } << 12)
-                | (uint64_t{ cand.comparison_free_only } << 13);
+                | (uint64_t{ options.subterm_reading } << 1)
+                | (uint64_t{ options.affine_reading } << 2)
+                | (uint64_t{ cand.node_limit == kBooleanCutLimit } << 3)
+                | (uint64_t{ cand.comparison_free_only } << 4)
+                | (static_cast< uint64_t >(options.constant_product_reading) << 8)
+                | (static_cast< uint64_t >(options.z3_settings.constant_products) << 12);
             h.Mix(flags);
             h.Mix(StableHash(options.z3_settings.llvm_passes));
             h.Mix(cand.var_names.size());
@@ -1172,7 +1187,16 @@ namespace cobra {
             // one, so that what is still being asked for survives the next
             // rotation instead of being dropped with what is not.
             std::optional< Entry > Find(const std::string &key) {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                {
+                    const std::shared_lock< std::shared_mutex > lock(mutex_);
+                    if (auto it = young_.find(key); it != young_.end()) {
+                        return it->second;
+                    }
+                    if (!old_.contains(key)) {
+                        return std::nullopt;
+                    }
+                }
+                const std::unique_lock< std::shared_mutex > lock(mutex_);
                 if (auto it = young_.find(key); it != young_.end()) {
                     return it->second;
                 }
@@ -1200,7 +1224,7 @@ namespace cobra {
                                  << (RejectReason().empty() ? "" : " (" + RejectReason() + ")") << " key "
                                  << key << "\n";
                 }
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::unique_lock< std::shared_mutex > lock(mutex_);
                 // A solved entry is a rewrite something proved; a null entry is
                 // only "nothing was found this time". The two are not
                 // interchangeable, and the same key receives both - the loop
@@ -1237,7 +1261,7 @@ namespace cobra {
             // Whether `key` was inserted once and has since been dropped. Only
             // the report asks, to say what the size limit costs in re-solves.
             bool WasEvicted(const std::string &key) const {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::shared_lock< std::shared_mutex > lock(mutex_);
                 return !young_.contains(key) && !old_.contains(key)
                     && ever_inserted_.contains(std::hash< std::string >{}(key));
             }
@@ -1268,7 +1292,7 @@ namespace cobra {
             // true. Nothing is written into the IR, so nothing travels with it, and the entry
             // is never served as an outcome - `Find` cannot see it.
             void RecordUnknown(const std::string &key, uint32_t scale) {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::unique_lock< std::shared_mutex > lock(mutex_);
                 if (unknown_.size() >= kMaxUnknown) {
                     unknown_.clear();
                 }
@@ -1288,7 +1312,7 @@ namespace cobra {
             // displaced.
             void Refute(const std::string &key) {
                 {
-                    const std::lock_guard< std::mutex > lock(mutex_);
+                    const std::unique_lock< std::shared_mutex > lock(mutex_);
                     for (auto *generation : { &young_, &old_ }) {
                         if (auto it = generation->find(key);
                             it != generation->end() && it->second != nullptr && !it->second->verified)
@@ -1303,7 +1327,7 @@ namespace cobra {
             // Whether a proof of this exact question has already run out of a budget at
             // least as large as `scale` gives it.
             bool WasUnknown(const std::string &key, uint32_t scale) const {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::shared_lock< std::shared_mutex > lock(mutex_);
                 const auto found = unknown_.find(key);
                 return found != unknown_.end() && found->second >= scale;
             }
@@ -1312,12 +1336,12 @@ namespace cobra {
             // whether the loop, had it asked again, would have done any better.
             // The memo of questions that ran out of budget, for `SaveUnknownMemo`.
             std::vector< std::pair< std::string, uint32_t > > Unknowns() const {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::shared_lock< std::shared_mutex > lock(mutex_);
                 return { unknown_.begin(), unknown_.end() };
             }
 
             std::vector< std::string > BackgroundUnknowns() const {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::shared_lock< std::shared_mutex > lock(mutex_);
                 return { background_unknown_.begin(), background_unknown_.end() };
             }
 
@@ -1325,7 +1349,7 @@ namespace cobra {
                 const std::vector< std::pair< std::string, uint32_t > > &unknowns,
                 const std::vector< std::string > &background
             ) {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::unique_lock< std::shared_mutex > lock(mutex_);
                 unknown_.clear();
                 unknown_.insert(unknowns.begin(), unknowns.end());
                 background_unknown_.clear();
@@ -1333,7 +1357,7 @@ namespace cobra {
             }
 
             void MarkBackgroundUnknown(const std::string &key) {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::unique_lock< std::shared_mutex > lock(mutex_);
                 if (background_unknown_.size() >= kMaxUnknown) {
                     background_unknown_.clear();
                 }
@@ -1341,7 +1365,7 @@ namespace cobra {
             }
 
             bool WasBackgroundUnknown(const std::string &key) const {
-                const std::lock_guard< std::mutex > lock(mutex_);
+                const std::shared_lock< std::shared_mutex > lock(mutex_);
                 return background_unknown_.contains(key);
             }
 
@@ -1363,7 +1387,7 @@ namespace cobra {
             // costing a rewrite.
             static constexpr size_t kMaxUnknown = size_t{ 1 } << 18;
 
-            mutable std::mutex mutex_;
+            mutable std::shared_mutex mutex_;
             std::unordered_map< std::string, Entry > young_;
             std::unordered_map< std::string, Entry > old_;
             std::unordered_set< size_t > ever_inserted_;
@@ -1448,25 +1472,17 @@ namespace cobra {
         enum class SolveVerdict : uint8_t { kSolved, kUnsolved, kNotCheaper };
 
 
-        // How many bits of each variable `expr` can see, read off the tree. A
-        // leaf narrower than the tree enters it as `var & (2^w - 1)` - that is
-        // how the detector models the extension that carries it up - so a
-        // variable met only under such a mask has `w` bits that matter and no
-        // others. Met anywhere else it is read in full. The answer depends on
-        // the tree alone, which keeps it inside what the outcome cache keys on.
-        void ReadWidths(const Expr &expr, uint32_t bitwidth, std::vector< uint32_t > &widths) {
-            const auto note = [&](uint32_t variable, uint32_t width) {
-                if (variable >= widths.size()) {
-                    widths.resize(variable + 1, 0);
+        // Which bits of each variable `expr` can see, read off the tree.
+        // Generalizes beyond contiguous low masks (`(1 << w) - 1`) to arbitrary
+        // constant bitmasks `var & M` so expressions like `(x & 0xFF00)` still
+        // enumerate over their 8 active bits instead of calling the SMT solver.
+        void ReadUsedMasks(const Expr &expr, uint32_t bitwidth, std::vector< uint64_t > &masks) {
+            const uint64_t full = Bitmask(bitwidth);
+            const auto note = [&](uint32_t variable, uint64_t used_mask) {
+                if (variable >= masks.size()) {
+                    masks.resize(variable + 1, 0);
                 }
-                widths[variable] = std::max(widths[variable], width);
-            };
-            const auto narrow_mask = [&](const Expr &node) -> uint32_t {
-                const uint64_t mask = node.constant_val;
-                if (node.kind != Expr::Kind::kConstant || mask == 0 || (mask & (mask + 1)) != 0) {
-                    return 0;
-                }
-                return std::min(static_cast< uint32_t >(std::popcount(mask)), bitwidth);
+                masks[variable] |= (used_mask & full);
             };
 
             std::vector< const Expr * > pending{ &expr };
@@ -1474,18 +1490,18 @@ namespace cobra {
                 const Expr *node = pending.back();
                 pending.pop_back();
                 if (node->kind == Expr::Kind::kVariable) {
-                    note(node->var_index, bitwidth);
+                    note(node->var_index, full);
                     continue;
                 }
                 if (node->kind == Expr::Kind::kAnd && node->children.size() == 2) {
                     const Expr &lhs = *node->children[0];
                     const Expr &rhs = *node->children[1];
-                    if (lhs.kind == Expr::Kind::kVariable && narrow_mask(rhs) != 0) {
-                        note(lhs.var_index, narrow_mask(rhs));
+                    if (lhs.kind == Expr::Kind::kVariable && rhs.kind == Expr::Kind::kConstant) {
+                        note(lhs.var_index, rhs.constant_val);
                         continue;
                     }
-                    if (rhs.kind == Expr::Kind::kVariable && narrow_mask(lhs) != 0) {
-                        note(rhs.var_index, narrow_mask(lhs));
+                    if (rhs.kind == Expr::Kind::kVariable && lhs.kind == Expr::Kind::kConstant) {
+                        note(rhs.var_index, lhs.constant_val);
                         continue;
                     }
                 }
@@ -1495,34 +1511,39 @@ namespace cobra {
             }
         }
 
-        // Settles `lhs == rhs` by running both over every input, when there are
-        // few enough of them to do that. Probes cannot stand in for this: a
-        // product masked down to one bit is an equality test in disguise -
-        // `((v ^ K) * (2^34 - 4)) & 2^33` is `v != K` - which differs from a
-        // constant at one input in 2^16, and neither the Boolean cube nor a
-        // random point ever lands on it. Nor can a solver be relied on to: it
-        // ran out of its budget on exactly that tree, a host that takes an
-        // unknown answer for a yes then accepted the constant, and `K` was one
-        // of the only two values the variable ever held - the flag an
-        // obfuscated conditional jump tests. Sixty-five thousand evaluations cost less
-        // than the solver's start-up and leave nothing to believe.
-        //
-        // Empty when the inputs are too many to walk - by count, or by count
-        // times the size of the two sides: a million inputs over a tree the
-        // detector expanded to thousands of nodes is billions of evaluations,
-        // past any budget the solver it stands in for would have been given.
+        // Deposit the low `popcount(mask)` bits of `packed` into the bit positions
+        // set in `mask` (software PDEP).
+        uint64_t ScatterBits(uint64_t packed, uint64_t mask) {
+            if ((mask & (mask + 1)) == 0) {
+                return packed & mask;
+            }
+            uint64_t result = 0;
+            uint64_t m      = mask;
+            while (m != 0) {
+                const uint64_t lsb = m & (~m + 1);
+                if ((packed & 1ULL) != 0) {
+                    result |= lsb;
+                }
+                packed >>= 1;
+                m &= (m - 1);
+            }
+            return result;
+        }
+
         std::optional< bool > DecideByEnumeration(
             const Expr &lhs, const Expr &rhs, uint32_t num_vars, uint32_t bitwidth
         ) {
             constexpr uint32_t kMaxInputBits   = 20;
             constexpr uint64_t kMaxEvaluations = uint64_t{ 1 } << 27;
 
-            std::vector< uint32_t > widths(num_vars, 0);
-            ReadWidths(lhs, bitwidth, widths);
-            ReadWidths(rhs, bitwidth, widths);
+            std::vector< uint64_t > used_masks(num_vars, 0);
+            ReadUsedMasks(lhs, bitwidth, used_masks);
+            ReadUsedMasks(rhs, bitwidth, used_masks);
+            std::vector< uint32_t > widths(used_masks.size(), 0);
             uint32_t input_bits = 0;
-            for (const uint32_t width : widths) {
-                input_bits += width;
+            for (size_t v = 0; v < used_masks.size(); ++v) {
+                widths[v] = static_cast< uint32_t >(std::popcount(used_masks[v]));
+                input_bits += widths[v];
                 if (input_bits > kMaxInputBits) {
                     return std::nullopt;
                 }
@@ -1535,15 +1556,44 @@ namespace cobra {
 
             const auto compiled_lhs = CompileExpr(lhs, bitwidth);
             const auto compiled_rhs = CompileExpr(rhs, bitwidth);
-            std::vector< uint64_t > values(widths.size(), 0);
+            const size_t nvars      = widths.size();
+            const uint64_t inputs   = uint64_t{ 1 } << input_bits;
+            if (inputs >= 8) {
+                std::vector< uint64_t > var_lanes(nvars * 8, 0);
+                std::vector< uint64_t > stack_lhs;
+                std::vector< uint64_t > stack_rhs;
+                uint64_t out_lhs[8];
+                uint64_t out_rhs[8];
+                for (uint64_t base = 0; base < inputs; base += 8) {
+                    for (uint64_t lane = 0; lane < 8; ++lane) {
+                        uint64_t rest = base + lane;
+                        for (size_t variable = 0; variable < nvars; ++variable) {
+                            const uint32_t w    = widths[variable];
+                            const uint64_t bits = w == 0 ? 0ULL : (rest & Bitmask(w));
+                            var_lanes[variable * 8 + lane] = ScatterBits(bits, used_masks[variable]);
+                            rest >>= w;
+                        }
+                    }
+                    EvalCompiledExprBatch8(compiled_lhs, var_lanes.data(), out_lhs, stack_lhs);
+                    EvalCompiledExprBatch8(compiled_rhs, var_lanes.data(), out_rhs, stack_rhs);
+                    for (size_t lane = 0; lane < 8; ++lane) {
+                        if (out_lhs[lane] != out_rhs[lane]) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            std::vector< uint64_t > values(nvars, 0);
             std::vector< uint64_t > stack_lhs;
             std::vector< uint64_t > stack_rhs;
-            const uint64_t inputs = uint64_t{ 1 } << input_bits;
             for (uint64_t input = 0; input < inputs; ++input) {
                 uint64_t rest = input;
-                for (size_t variable = 0; variable < widths.size(); ++variable) {
-                    values[variable] = rest & Bitmask(widths[variable]);
-                    rest >>= widths[variable];
+                for (size_t variable = 0; variable < nvars; ++variable) {
+                    const uint32_t w    = widths[variable];
+                    const uint64_t bits = w == 0 ? 0ULL : (rest & Bitmask(w));
+                    values[variable]    = ScatterBits(bits, used_masks[variable]);
+                    rest >>= w;
                 }
                 if (EvalCompiledExpr(compiled_lhs, values, stack_lhs)
                     != EvalCompiledExpr(compiled_rhs, values, stack_rhs))
@@ -1866,7 +1916,7 @@ namespace cobra {
                 return state;
             };
             std::vector< std::vector< uint64_t > > probes(kProbes, std::vector< uint64_t >(base));
-            for (int round = 0; round < kProbes; ++round) {
+            for (size_t round = 0; round < static_cast< size_t >(kProbes); ++round) {
                 for (auto &value : probes[round]) {
                     value = (round < 16 ? kBoundary[next() % 7] : next()) & Bitmask(bw);
                 }
@@ -1903,16 +1953,24 @@ namespace cobra {
                     if (opposite) {
                         claim = Expr::BitwiseXor(std::move(claim), Expr::Constant(1));
                     }
+                    // Speculative condition merging is purely an optimization hint: try the
+                    // zero-cost ring normalizer first, cap the solver timeout so hard raw-flag
+                    // pairs never burn 1,000 ms each, and never mark the candidate `RestedOnUnknown`
+                    // (which would prevent OutcomeCache insertion and re-trigger timeouts every run).
+                    if (ProveEqualByRingNormalForm(*conditions[slot], *claim, bw)) {
+                        ++stats.boolean_merged;
+                        representative[slot] = other;
+                        negated[slot]        = opposite;
+                        break;
+                    }
                     auto settings = options.z3_settings;
-                    // An undecided merge is not made, whatever the host takes
-                    // an unknown answer to mean elsewhere.
                     settings.unknown_result_mode = Z3UnknownResultMode::kFail;
+                    settings.timeout_ms          = std::min< uint32_t >(settings.timeout_ms, 25u);
                     const auto proof =
                         VerifyExprsWithStrategy(*conditions[slot], *claim, cand.var_names, bw, settings);
                     ++stats.solver_calls;
                     if (proof.unknown) {
                         ++stats.boolean_undecided;
-                        RestedOnUnknown() = true;
                         continue;
                     }
                     if (proof.equivalent) {
@@ -2109,7 +2167,9 @@ namespace cobra {
             // arithmetic above it - a 32-bit read summed into a 64-bit address,
             // say - which is most of where this shape is written.
             const bool searched = result.has_value() && result.value().kind == SimplifyOutcome::Kind::kSimplified;
-            if (!searched && options.z3_verify && options.z3_settings.sweep && ast != nullptr) {
+            if (!searched && options.z3_verify
+                && (options.z3_settings.sweep || cand.tree_size <= 24) && ast != nullptr)
+            {
                 const auto count = static_cast< uint32_t >(cand.var_names.size());
                 for (uint32_t index = 0; index < count; ++index) {
                     auto leaf = LeafExpr(cand, index);
@@ -2334,7 +2394,7 @@ namespace cobra {
                           .enabled_families = options.enabled_families,
                           .evaluator        = Evaluator::FromExpr(*read, bw),
                           .demanded_mask    = cand.demanded_mask,
-                          .read_shifted_operand = options.unblock_shared_values };
+                          .read_shifted_operand = true };
             const auto sig = EvaluateBooleanSignature(*read, variables, bw);
             auto result    = Simplify(sig, cand.var_names, read.get(), opts);
             if (!result.has_value() || result.value().kind != SimplifyOutcome::Kind::kSimplified) {
@@ -2727,6 +2787,16 @@ namespace cobra {
             // it is the rewrite, and the readings after the search are not asked.
             const OutcomeCache::Entry affine =
                 options.affine_reading ? ProposeAffineRewrite(cand, stats) : nullptr;
+            // Short-circuit immediately when the cheap affine probe already found
+            // a constant or single-variable rewrite (cost <= 1): no search can beat
+            // 0 instructions, and skipping full synthesis avoids wasted work.
+            if (affine != nullptr && affine->expr != nullptr
+                && (affine->expr->kind == Expr::Kind::kConstant
+                    || affine->expr->kind == Expr::Kind::kVariable))
+            {
+                verdict = SolveVerdict::kSolved;
+                return affine;
+            }
             // On a tie the sum: `lo + 1` and not `-(~lo)`, the form the rest of
             // LLVM reads and folds further.
             const auto or_affine = [&](OutcomeCache::Entry found) -> OutcomeCache::Entry {
@@ -3125,13 +3195,14 @@ namespace cobra {
         // rewrite names its variables by position. Returns the rewrite marked
         // verified, or null when the proof fails or cannot be had.
 #ifdef COBRA_HAS_Z3
-        // `lhs = rhs` asked again over the products of what they read
-        // (`ProductVariables`), for a proof that had no answer as it was asked;
-        // nothing when no variable is read only as products by constants.
-        std::optional< Z3VerifyResult > VerifyOverProducts(
-            const Expr &lhs, const Expr &rhs, const std::vector< std::string > &var_names, uint32_t bitwidth,
-            const Z3VerificationSettings &settings
-        );
+        struct ProductVariable
+        {
+            uint32_t var    = 0;
+            uint64_t factor = 0; // the odd `p`
+        };
+        std::vector< ProductVariable > ProductVariables(const Expr &e, size_t vars);
+        std::unique_ptr< Expr >
+        OverProducts(const Expr &e, const std::vector< ProductVariable > &changed, uint32_t bitwidth);
 #endif
 
         OutcomeCache::Entry VerifyCandidate(
@@ -3151,22 +3222,24 @@ namespace cobra {
 
             // A rewrite the boolean reading found stands on merges of
             // conditions and on a search over a tree that is not the one it
-            // replaces: the solver proves it against the tree or it is not
-            // taken. Enumeration and the ring normal form may still refute it,
-            // but a proof from either is not the proof asked for, and neither
-            // is an `unknown` answer, whatever the host takes one to mean.
-            const bool solver_only = proposal.boolean_reading;
-            if (solver_only && (!options.z3_verify || ast == nullptr)) {
+            // replaces: it must never be accepted on an `unknown` solver result.
+            // Exact proofs (exhaustive enumeration and `ProveEqualByRingNormalForm`)
+            // prove the full restored identity `*original == *rewritten` identically
+            // to the solver and are 100% sound.
+            const bool forbid_unknown = proposal.boolean_reading;
+            if (forbid_unknown && (!options.z3_verify || ast == nullptr)) {
                 ++NumSkippedUnsupported;
                 return nullptr;
             }
 
             // Proved outright where the inputs can be walked, on the bits the
-            // rewrite was found for. This runs whether or not a solver is asked
-            // for: a rewrite it refutes is wrong either way, and one it proves
-            // has nothing left for the solver to say.
+            // rewrite was found for. When `demanded_mask` is a contiguous low mask
+            // `(1 << k) - 1` and both sides only read low bits (`ReadsLowBitsOnly`),
+            // prove directly at width `k` without wrapping in `& mask` at 64 bits.
             bool proved           = false;
             bool accepted_unknown = false;
+            uint32_t proof_bw     = cand.bitwidth;
+            bool narrowed_proof   = false;
             if (ast != nullptr) {
                 auto rewritten = CloneExpr(*proposal.expr);
                 if (!positions.empty()) {
@@ -3174,15 +3247,23 @@ namespace cobra {
                 }
                 auto original = CloneExpr(*ast);
                 if (cand.demanded_mask != Bitmask(cand.bitwidth)) {
-                    original =
-                        Expr::BitwiseAnd(std::move(original), Expr::Constant(cand.demanded_mask));
-                    rewritten =
-                        Expr::BitwiseAnd(std::move(rewritten), Expr::Constant(cand.demanded_mask));
+                    const uint32_t low_bits = static_cast< uint32_t >(std::popcount(cand.demanded_mask));
+                    if (low_bits >= 1 && low_bits < cand.bitwidth && cand.demanded_mask == Bitmask(low_bits)
+                        && ReadsLowBitsOnly(*original) && ReadsLowBitsOnly(*rewritten))
+                    {
+                        proof_bw       = low_bits;
+                        narrowed_proof = true;
+                    } else {
+                        original =
+                            Expr::BitwiseAnd(std::move(original), Expr::Constant(cand.demanded_mask));
+                        rewritten =
+                            Expr::BitwiseAnd(std::move(rewritten), Expr::Constant(cand.demanded_mask));
+                    }
                 }
                 const auto enumeration_begin = std::chrono::steady_clock::now();
                 const auto decided           = DecideByEnumeration(
                     *original, *rewritten, static_cast< uint32_t >(cand.var_names.size()),
-                    cand.bitwidth
+                    proof_bw
                 );
                 stats.enumeration_nanoseconds += since(enumeration_begin);
                 if (decided.has_value()) {
@@ -3199,17 +3280,106 @@ namespace cobra {
                     );
                     return nullptr;
                 }
-                proved = decided.has_value() && !solver_only;
+                proved = decided.has_value();
+
+                // Fast concrete counterexample screen before ring proving or Bitwuzla:
+                // any single concrete witness where `EvalExpr(original) != EvalExpr(rewritten)`
+                // is an exact mathematical refutation in ~10 microseconds, avoiding wasted
+                // solver SAT/UNKNOWN calls on false proposals.
+                if (!proved) {
+                    const uint32_t nvars = static_cast< uint32_t >(cand.var_names.size());
+                    const uint64_t mask  = Bitmask(proof_bw);
+                    const uint64_t msb   = proof_bw > 0 ? (uint64_t{ 1 } << (proof_bw - 1)) : 0;
+                    const uint64_t kVals[] = {
+                        0, 1, 2, mask, mask - 1, msb, msb - 1,
+                        uint64_t{ 0x5555555555555555ULL } & mask,
+                        uint64_t{ 0xAAAAAAAAAAAAAAAAULL } & mask,
+                        uint64_t{ 0xFFFFFFFFULL } & mask,
+                        uint64_t{ 0x80000000ULL } & mask
+                    };
+                    // Extract AST constants (and their negations/neighbours) so narrow
+                    // equality traps like `((x - C) | (C - x)) >> 63` are refuted concretely
+                    // in microseconds instead of timing out in Bitwuzla.
+                    llvm::SmallVector< uint64_t, 32 > ast_vals;
+                    {
+                        llvm::SmallVector< const Expr *, 64 > work{ original.get() };
+                        size_t visited = 0;
+                        while (!work.empty() && ast_vals.size() < 24 && visited < 256) {
+                            const Expr *cur = work.pop_back_val();
+                            ++visited;
+                            if (cur->kind == Expr::Kind::kConstant) {
+                                const uint64_t c = cur->constant_val & mask;
+                                const uint64_t nc = (~c + 1) & mask;
+                                for (const uint64_t cand_v : { c, nc, (c - 1) & mask, (c + 1) & mask }) {
+                                    if (ast_vals.size() < 24 && !llvm::is_contained(ast_vals, cand_v)) {
+                                        ast_vals.push_back(cand_v);
+                                    }
+                                }
+                            }
+                            for (const auto &child : cur->children) {
+                                work.push_back(child.get());
+                            }
+                        }
+                    }
+                    uint64_t rng = 0x9E3779B97F4A7C15ULL ^ (static_cast< uint64_t >(proof_bw) << 48)
+                        ^ cand.fingerprint.structure;
+                    const auto next = [&] {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        return rng;
+                    };
+                    std::vector< uint64_t > vals(nvars, 0);
+                    const unsigned total_rounds = 64 + static_cast< unsigned >(ast_vals.size());
+                    for (unsigned round = 0; round < total_rounds; ++round) {
+                        if (round < ast_vals.size()) {
+                            const uint64_t c = ast_vals[round];
+                            for (uint32_t v = 0; v < nvars; ++v) {
+                                vals[v] = c;
+                            }
+                        } else if (round - ast_vals.size() < 16) {
+                            const unsigned r = round - static_cast< unsigned >(ast_vals.size());
+                            // Boundary & pairwise-correlated inputs (v_i == v_j, v_i == -v_j, v_i == v_j + 1)
+                            const uint64_t base = kVals[r % 11];
+                            for (uint32_t v = 0; v < nvars; ++v) {
+                                if (r < 8) {
+                                    vals[v] = (base + (r & 1 ? v : 0)) & mask;
+                                } else if (r < 12) {
+                                    vals[v] = ((v & 1) ? (~base + 1) : base) & mask;
+                                } else {
+                                    vals[v] = kVals[next() % 11];
+                                }
+                            }
+                        } else if (round - ast_vals.size() < 32 && nvars >= 2) {
+                            const unsigned r = round - static_cast< unsigned >(ast_vals.size());
+                            const uint64_t x = next() & mask;
+                            for (uint32_t v = 0; v < nvars; ++v) {
+                                vals[v] = (v == (r % nvars) ? x : (r & 1 ? (x + 1) : x)) & mask;
+                            }
+                        } else {
+                            for (uint32_t v = 0; v < nvars; ++v) {
+                                vals[v] = next() & mask;
+                            }
+                        }
+                        if (EvalExpr(*original, vals, proof_bw) != EvalExpr(*rewritten, vals, proof_bw)) {
+                            ++NumSkippedUnsupported;
+                            CountVerification([](VerificationCounters &counters) {
+                                ++counters.refuted_by_enumeration;
+                            });
+                            return nullptr;
+                        }
+                    }
+                }
 
                 // Then by algebra, before any solver: a normal form over the ring
                 // settles in microseconds what bit-blasting a multiplier cannot in
                 // seconds (see `ProveEqualByRingNormalForm`). It only ever proves,
                 // so what it does not settle goes on to the solver as before.
-                if (!proved && !solver_only) {
+                if (!proved) {
                     const auto ring_begin = std::chrono::steady_clock::now();
                     ++stats.ring_attempted;
-                    proved = ProveEqualByRingNormalForm(*original, *rewritten, cand.bitwidth);
-                    if (proved && !RingProofSurvivesSampling(*original, *rewritten, cand)) {
+                    proved = ProveEqualByRingNormalForm(*original, *rewritten, proof_bw);
+                    if (proved && !narrowed_proof && !RingProofSurvivesSampling(*original, *rewritten, cand)) {
                         proved = false;
                     }
                     stats.ring_nanoseconds += since(ring_begin);
@@ -3234,49 +3404,83 @@ namespace cobra {
                 }
 
                 // A rewrite found for the demanded bits is proved on those:
-                // both sides are masked to them.
+                // either directly at narrowed width `proof_bw` or masked to `demanded_mask`.
                 auto proved_ast = CloneExpr(*ast);
-                if (cand.demanded_mask != Bitmask(cand.bitwidth)) {
+                if (cand.demanded_mask != Bitmask(cand.bitwidth) && !narrowed_proof) {
                     proved_ast =
                         Expr::BitwiseAnd(std::move(proved_ast), Expr::Constant(cand.demanded_mask));
                     z3_expr =
                         Expr::BitwiseAnd(std::move(z3_expr), Expr::Constant(cand.demanded_mask));
                 }
-                // The budget is the size of the obligation, not a constant.
-                //
-                // A proof over a thirty-node tree of xors, shifts and a
-                // comparison is not the same question as one over a three-node
-                // ring identity, and giving both the same milliseconds means
-                // the big trees are the ones that time out - the very ones a
-                // rewrite is worth most on. Worse, the outcome is then decided
-                // by how fast the machine happened to be: on one workload
-                // an obfuscated store address was proved equal to `rdx + 8` by
-                // the search and then dropped because the proof wanted 255 ms
-                // against a flat 250, and the store went on may-aliasing the
-                // frame and stopping the host's analysis.
-                //
-                // Scaling is close to free. The candidates are overwhelmingly
-                // small, and a small tree keeps exactly the budget it had; only
-                // a tree past `kNodesPerBudget` asks for more, and the cap
-                // keeps the worst case bounded. Nothing here accepts an
-                // unproved rewrite: a timeout is still a timeout, this only
-                // decides how long the solver is given before it is called one.
                 auto settings = options.z3_settings;
                 settings.timeout_ms *= ProofBudgetScale(cand, options);
+
+                // Up-front bijective change-of-variable over odd constant products (`w = x * p`):
+                // when a variable appears only in constant products with an odd factor `p`,
+                // substituting `w = x * p` is a bijection on Z/2^w (preserving BOTH UNSAT and SAT)
+                // and eliminates wide multipliers BEFORE Bitwuzla ever runs!
+                const Expr *ask_lhs = proved_ast.get();
+                const Expr *ask_rhs = z3_expr.get();
+                std::unique_ptr< Expr > over_lhs;
+                std::unique_ptr< Expr > over_rhs;
+                bool tried_over_products = false;
+                if (options.constant_product_reading != ConstantProductReading::kLinear) {
+                    const auto both    = Expr::BitwiseXor(CloneExpr(*proved_ast), CloneExpr(*z3_expr));
+                    const auto changed = ProductVariables(*both, cand.var_names.size());
+                    if (!changed.empty()) {
+                        over_lhs            = OverProducts(*proved_ast, changed, proof_bw);
+                        over_rhs            = OverProducts(*z3_expr, changed, proof_bw);
+                        tried_over_products = true;
+                        {
+                            const auto ring_begin = std::chrono::steady_clock::now();
+                            ++stats.ring_attempted;
+                            if (ProveEqualByRingNormalForm(*over_lhs, *over_rhs, proof_bw)) {
+                                stats.ring_nanoseconds += since(ring_begin);
+                                ++stats.ring_proved;
+                                proved = true;
+                            } else {
+                                stats.ring_nanoseconds += since(ring_begin);
+                            }
+                        }
+                        ask_lhs = over_lhs.get();
+                        ask_rhs = over_rhs.get();
+                    }
+                }
+                if (proved) {
+                    return std::make_shared< const CandidateOutcome >(CandidateOutcome{
+                        .expr               = CloneExpr(*proposal.expr),
+                        .real_vars          = proposal.real_vars,
+                        .real_var_positions = proposal.real_var_positions,
+                        .accepted_unknown   = false,
+                        .verified           = true,
+                        .boolean_reading    = proposal.boolean_reading,
+                        .affine_reading     = proposal.affine_reading });
+                }
+
                 const auto solver_begin = std::chrono::steady_clock::now();
                 auto z3_result          = VerifyExprsWithStrategy(
-                    *proved_ast, *z3_expr, cand.var_names, cand.bitwidth, settings
+                    *ask_lhs, *ask_rhs, cand.var_names, proof_bw, settings
                 );
-                // A tree that reads a value only through products by constants
-                // and a rewrite that reads it as another product is a question
-                // about two products the solver bit-blasts, which it often
-                // cannot answer: `-(x * -k)` written the long way round against
-                // `x * k`. Over `w = x * p` it is a question about `w` alone.
-                if (z3_result.unknown && options.constant_product_reading != ConstantProductReading::kLinear) {
-                    if (auto over = VerifyOverProducts(*proved_ast, *z3_expr, cand.var_names, cand.bitwidth, settings);
-                        over.has_value() && !over->unknown)
-                    {
-                        z3_result = *over;
+                // If the bijective product transform came back UNKNOWN, fall back to the original
+                // form with a capped remaining budget (never doubling timeouts).
+                if (z3_result.unknown && tried_over_products) {
+                    const auto spent_ms = static_cast< uint32_t >(
+                        std::chrono::duration_cast< std::chrono::milliseconds >(
+                            std::chrono::steady_clock::now() - solver_begin
+                        )
+                            .count()
+                    );
+                    if (settings.timeout_ms == 0 || spent_ms + 20 < settings.timeout_ms) {
+                        auto fallback_settings = settings;
+                        if (settings.timeout_ms > 0) {
+                            fallback_settings.timeout_ms = settings.timeout_ms - spent_ms;
+                        }
+                        auto orig_res = VerifyExprsWithStrategy(
+                            *proved_ast, *z3_expr, cand.var_names, proof_bw, fallback_settings
+                        );
+                        if (!orig_res.unknown) {
+                            z3_result = orig_res;
+                        }
                     }
                 }
                 const uint64_t solving = since(solver_begin);
@@ -3344,7 +3548,7 @@ namespace cobra {
                 if (unknown != nullptr) {
                     *unknown = z3_result.unknown;
                 }
-                if (solver_only && z3_result.unknown) {
+                if (forbid_unknown && z3_result.unknown) {
                     ++NumSkippedUnsupported;
                     LLVM_DEBUG(
                         llvm::dbgs() << "CoBRA: skipping — a boolean reading needs a proof and the "
@@ -3413,29 +3617,66 @@ namespace cobra {
             const MBACandidate &cand, const CandidateOutcome &proposal,
             const CobraPassOptions &options, CobraStatistics &stats, bool *unknown = nullptr
         ) {
+            using Clock = std::chrono::steady_clock;
+            const auto start_tp = Clock::now();
+            const uint32_t scale = ProofBudgetScale(cand, options);
+            const uint64_t total_budget_ms =
+                options.z3_settings.timeout_ms > 0
+                ? static_cast< uint64_t >(options.z3_settings.timeout_ms) * scale
+                : 0ULL;
+            auto remaining_options = [&](const CobraPassOptions &base) -> std::optional< CobraPassOptions > {
+                if (total_budget_ms == 0) {
+                    return base;
+                }
+                const auto elapsed_ms = static_cast< uint64_t >(
+                    std::chrono::duration_cast< std::chrono::milliseconds >(Clock::now() - start_tp).count()
+                );
+                if (elapsed_ms + 20 >= total_budget_ms) {
+                    return std::nullopt;
+                }
+                CobraPassOptions capped = base;
+                const uint64_t rem_ms   = total_budget_ms - elapsed_ms;
+                capped.z3_settings.timeout_ms =
+                    static_cast< uint32_t >(std::max< uint64_t >(1, rem_ms / scale));
+                return capped;
+            };
+
             auto verified = VerifyCandidate(cand, proposal, options, stats, unknown);
             // An affine reading the proof turned down was the probes' guess: the
             // tree goes to the readings it was read ahead of, and what they
             // propose is proved in its place.
             if (verified == nullptr && proposal.affine_reading && !(unknown != nullptr && *unknown)) {
-                CobraPassOptions without = options;
-                without.affine_reading   = false;
-                auto verdict             = SolveVerdict::kUnsolved;
-                auto other               = ProposeRewrite(cand, without, verdict, stats);
+                auto capped = remaining_options(options);
+                if (!capped) {
+                    return nullptr;
+                }
+                capped->affine_reading = false;
+                auto verdict           = SolveVerdict::kUnsolved;
+                auto other             = ProposeRewrite(cand, *capped, verdict, stats);
                 if (other == nullptr) {
                     return nullptr;
                 }
-                return other->verified ? other : VerifyCandidateOrOrdinary(cand, *other, without, stats, unknown);
+                return other->verified ? other : VerifyCandidateOrOrdinary(cand, *other, *capped, stats, unknown);
             }
             if (verified != nullptr || !proposal.boolean_reading || cand.node_limit == kBooleanCutLimit) {
                 return verified;
             }
+            auto capped = remaining_options(options);
+            if (!capped) {
+                return nullptr;
+            }
             auto verdict  = SolveVerdict::kUnsolved;
-            auto ordinary = ProposeOrdinaryRewrite(cand, options, verdict, stats);
+            auto ordinary = ProposeOrdinaryRewrite(cand, *capped, verdict, stats);
             if (ordinary == nullptr || ordinary->boolean_reading) {
                 return nullptr;
             }
-            auto proved = VerifyCandidate(cand, *ordinary, options, stats);
+            if (ordinary->expr != nullptr && proposal.expr != nullptr && ordinary->real_var_positions.empty()
+                && proposal.real_var_positions.empty()
+                && ExprStructurallyEqual(*ordinary->expr, *proposal.expr))
+            {
+                return nullptr;
+            }
+            auto proved = VerifyCandidate(cand, *ordinary, *capped, stats);
             if (proved != nullptr && unknown != nullptr) {
                 *unknown = false;
             }
@@ -3485,7 +3726,7 @@ namespace cobra {
         // leaf to `cand`, and with it free the root is the extension of
         // nothing, while read through its condition it may be.
         std::optional< std::pair< uint32_t, SliceExtension > > SliceToRead(
-            const MBACandidate &cand, const CobraPassOptions &options, CobraStatistics &stats,
+            const MBACandidate &cand, const CobraPassOptions &options, CobraStatistics & /*stats*/,
             const MBACandidate *reading = nullptr
         ) {
             const MBACandidate &model = reading != nullptr ? *reading : cand;
@@ -3593,6 +3834,10 @@ namespace cobra {
             {
                 ++(*decided ? stats.slice_proved : stats.slice_refuted);
                 return *decided ? ClaimVerdict::kProved : ClaimVerdict::kRefuted;
+            }
+            if (ProveEqualByRingNormalForm(*claim.expr, *claimed, bw)) {
+                ++stats.slice_proved;
+                return ClaimVerdict::kProved;
             }
 #ifdef COBRA_HAS_Z3
             auto settings = options.z3_settings;
@@ -3790,6 +4035,7 @@ namespace cobra {
                 const std::lock_guard< std::mutex > lock(mutex_);
                 const uint64_t run = ++last_run_;
                 running_by_run_[run] = 0;
+                cancel_by_run_[run]  = std::make_shared< std::atomic< bool > >(false);
                 return run;
             }
 
@@ -3798,10 +4044,14 @@ namespace cobra {
                 const std::string &key, const MBACandidate &cand, const CobraPassOptions &options,
                 uint32_t budget, uint64_t run
             ) {
+                std::shared_ptr< std::atomic< bool > > run_cancel;
                 {
                     const std::lock_guard< std::mutex > lock(mutex_);
                     if (by_key_.contains(key)) {
                         return false;
+                    }
+                    if (auto it = cancel_by_run_.find(run); it != cancel_by_run_.end()) {
+                        run_cancel = it->second;
                     }
                 }
                 auto task      = std::make_shared< Task >();
@@ -3809,6 +4059,7 @@ namespace cobra {
                 task->run      = run;
                 task->options  = options;
                 task->budget   = budget;
+                task->cancelled = std::move(run_cancel);
                 // Only what the search and the proof read: no IR. The evaluator
                 // is copied, which is what makes it safe to run on another
                 // thread (see the contract in Evaluator.h).
@@ -3911,6 +4162,9 @@ namespace cobra {
             // waiting on work that was not its own.
             void Drain(uint64_t run, CobraStatistics &stats) {
                 std::unique_lock< std::mutex > lock(mutex_);
+                if (auto it = cancel_by_run_.find(run); it != cancel_by_run_.end() && it->second != nullptr) {
+                    it->second->store(true, std::memory_order_relaxed);
+                }
                 std::erase_if(queue_, [&](const std::shared_ptr< Task > &task) {
                     if (task->run != run) {
                         return false;
@@ -3925,6 +4179,7 @@ namespace cobra {
                 const auto begin = std::chrono::steady_clock::now();
                 done_.wait(lock, [&] { return running_by_run_[run] == 0; });
                 running_by_run_.erase(run);
+                cancel_by_run_.erase(run);
                 stats.background_drain_nanoseconds += Since(begin);
             }
 
@@ -3939,6 +4194,7 @@ namespace cobra {
                 CobraPassOptions options;
                 uint32_t budget = 0;
                 std::vector< bool > leaf_needs_cast;
+                std::shared_ptr< std::atomic< bool > > cancelled;
                 State state     = kPending;
             };
 
@@ -3956,7 +4212,7 @@ namespace cobra {
                     return static_cast< unsigned >(std::strtoul(count, nullptr, 10));
                 }
                 const unsigned hardware = std::thread::hardware_concurrency();
-                return hardware > 2 ? std::min(4U, hardware - 2) : 0U;
+                return hardware > 3 ? std::min(3U, hardware / 3) : (hardware > 2 ? 1U : 0U);
             }
 
             explicit Speculation(unsigned threads) {
@@ -4014,10 +4270,21 @@ namespace cobra {
             }
 
             static void Solve(Task &task) {
+                const auto is_cancelled = [&] {
+                    return task.cancelled != nullptr
+                        && task.cancelled->load(std::memory_order_relaxed);
+                };
+                if (is_cancelled()) {
+                    return;
+                }
+                task.options.z3_settings.cancel = task.cancelled.get();
                 const auto begin = std::chrono::steady_clock::now();
                 CobraStatistics stats;
                 auto verdict  = SolveVerdict::kUnsolved;
                 auto proposal = ProposeRewrite(task.input, task.options, verdict, stats);
+                if (is_cancelled()) {
+                    return;
+                }
                 // Nothing found on an unfinished proof is no answer: the loop
                 // asks for itself rather than being served a refusal.
                 if (proposal == nullptr && RestedOnUnknown()) {
@@ -4043,17 +4310,20 @@ namespace cobra {
                         bool unknown  = false;
                         const auto verify_begin = std::chrono::steady_clock::now();
                         const uint64_t cpu_begin = ThreadCpuNanoseconds();
-                        auto verified = VerifyCandidateOrOrdinary(
+                        // Verify strictly the proposed expression (`VerifyCandidate`, never
+                        // substituting an `ordinary` fallback on a worker): if a `boolean` or
+                        // `affine` proposal is refuted, leave `entry = proposal` unverified so
+                        // the main thread checks exact live budget first and then runs
+                        // `VerifyCandidateOrOrdinary` identically to `COBRA_THREADS=0`.
+                        auto verified = VerifyCandidate(
                             task.input, *proposal, task.options, stats, &unknown
                         );
-                        // A proof the solver could not finish is not a refutation:
-                        // the entry keeps the proposal, unproved. A worker's timeout
-                        // read as "no rewrite" and cached under the key made what is
-                        // simplified depend on thread timing - with workers off the
-                        // loop proved what, with workers on, a worker had abandoned.
+                        if (is_cancelled()) {
+                            return;
+                        }
                         if (verified != nullptr) {
                             entry = std::move(verified);
-                        } else if (!unknown) {
+                        } else if (!unknown && !proposal->boolean_reading && !proposal->affine_reading) {
                             entry = nullptr;
                         }
                         // The same question at the same budget the loop would ask it
@@ -4095,6 +4365,7 @@ namespace cobra {
             unsigned running_ = 0;
             uint64_t last_run_ = 0;
             std::unordered_map< uint64_t, unsigned > running_by_run_;
+            std::unordered_map< uint64_t, std::shared_ptr< std::atomic< bool > > > cancel_by_run_;
         };
 
         // A product by a constant with no reader but the one asking: `mul x, k`,
@@ -4344,11 +4615,14 @@ namespace cobra {
         // readers. They keep it, and the sum reads the factor taken out all the
         // same: the tree it roots is the one that has to be proved, and the
         // products another reader holds make it no easier.
-        bool HoistConstantFactors(llvm::Function &f, bool shared) {
+        bool HoistConstantFactors(llvm::Function &f, const llvm::DominatorTree &dominators, bool shared) {
             bool changed = false;
             for (unsigned round = 0; round < 4; ++round) {
                 bool moved = false;
                 for (auto &block : f) {
+                    if (!dominators.isReachableFromEntry(&block)) {
+                        continue;
+                    }
                     for (auto it = block.begin(); it != block.end();) {
                         auto *inst = &*it++;
                         const unsigned opcode = inst->getOpcode();
@@ -4432,7 +4706,9 @@ namespace cobra {
                 // Products by constants, per value multiplied, in function order.
                 llvm::MapVector< llvm::Value *, llvm::SmallVector< Member, 4 > > products;
                 for (auto &inst : llvm::instructions(f)) {
-                    inst.setMetadata(kind_, nullptr);
+                    if (inst.hasMetadata(kind_)) {
+                        inst.setMetadata(kind_, nullptr);
+                    }
                     auto *mul = llvm::dyn_cast< llvm::BinaryOperator >(&inst);
                     if (mul == nullptr || mul->getOpcode() != llvm::Instruction::Mul || !mul->getType()->isIntegerTy()
                         || mul->getType()->getIntegerBitWidth() > 64)
@@ -4490,6 +4766,43 @@ namespace cobra {
                             });
                         });
                         if (!related) {
+                            continue;
+                        }
+                        // Only mutate IR when >= 2 members of this family actually feed a
+                        // common downstream integer/comparison expression (within bounded
+                        // forward fan-out), avoiding pointless IR churn + 2x AM.invalidate()
+                        // on unrelated products in separate dead/independent paths.
+                        bool has_common_consumer = false;
+                        llvm::DenseMap< const llvm::Instruction *, uint32_t > reached_by;
+                        for (size_t mi = 0; mi < family.size() && !has_common_consumer; ++mi) {
+                            const uint32_t bit = mi < 32 ? (uint32_t{ 1 } << mi) : uint32_t{ 1 } << 31;
+                            llvm::SmallVector< const llvm::Instruction *, 16 > work{ family[mi].product };
+                            llvm::SmallPtrSet< const llvm::Instruction *, 32 > visited;
+                            visited.insert(family[mi].product);
+                            size_t steps = 0;
+                            while (!work.empty() && steps < 64 && !has_common_consumer) {
+                                const auto *cur = work.pop_back_val();
+                                ++steps;
+                                for (const auto *u : cur->users()) {
+                                    const auto *ui = llvm::dyn_cast< llvm::Instruction >(u);
+                                    if (ui == nullptr || ui->isTerminator()
+                                        || llvm::isa< llvm::StoreInst, llvm::CallBase >(ui))
+                                    {
+                                        continue;
+                                    }
+                                    uint32_t &mask = reached_by[ui];
+                                    if (mask != 0 && (mask & ~bit) != 0) {
+                                        has_common_consumer = true;
+                                        break;
+                                    }
+                                    mask |= bit;
+                                    if (visited.insert(ui).second) {
+                                        work.push_back(ui);
+                                    }
+                                }
+                            }
+                        }
+                        if (!has_common_consumer) {
                             continue;
                         }
                         llvm::BinaryOperator *shared = nullptr;
@@ -4589,8 +4902,10 @@ namespace cobra {
                     llvm::IRBuilder<> builder(value);
                     llvm::Value *rebuilt = builder.CreateMul(left, right);
                     if (auto *product = llvm::dyn_cast< llvm::BinaryOperator >(rebuilt)) {
-                        product->setHasNoSignedWrap(record.nsw);
-                        product->setHasNoUnsignedWrap(record.nuw);
+                        if (!rewritten) {
+                            product->setHasNoSignedWrap(record.nsw);
+                            product->setHasNoUnsignedWrap(record.nuw);
+                        }
                         for (const auto &[kind, node] : record.metadata) {
                             product->setMetadata(kind, node);
                         }
@@ -4618,7 +4933,9 @@ namespace cobra {
                     }
                 }
                 for (auto &inst : llvm::instructions(f)) {
-                    inst.setMetadata(kind_, nullptr);
+                    if (inst.hasMetadata(kind_)) {
+                        inst.setMetadata(kind_, nullptr);
+                    }
                 }
             }
 
@@ -4664,6 +4981,9 @@ namespace cobra {
         bool WidenExtendedBitwise(llvm::Function &f, const llvm::DominatorTree &dominators, bool shared) {
             bool changed = false;
             for (auto &block : f) {
+                if (!dominators.isReachableFromEntry(&block)) {
+                    continue;
+                }
                 for (auto it = block.begin(); it != block.end();) {
                     auto *ext = llvm::dyn_cast< llvm::CastInst >(&*it++);
                     if (ext == nullptr
@@ -5285,12 +5605,7 @@ namespace cobra {
         // `-m`) is then one word read twice, and the solver no longer has to
         // relate two products it bit-blasts. The variables of a question are
         // words of the full width, never narrowed, so the map is one to one
-        // over all of them.
-        struct ProductVariable
-        {
-            uint32_t var    = 0;
-            uint64_t factor = 0; // the odd `p`
-        };
+        // over all of them. (`struct ProductVariable` is defined above `VerifyCandidate`.)
 
         // The inverse of an odd `a` modulo 2^bitwidth: each Newton step doubles
         // the low bits that are right, and `a` is its own inverse modulo 8.
@@ -5380,38 +5695,30 @@ namespace cobra {
             return result;
         }
 
-        // Whether `lhs` and `rhs` agree for every value of their variables:
-        // asked as they are, and asked again over the products of what they read
-        // when the solver had no answer. A refutation is final: the change is
-        // one to one, so the statement is false over the products too.
-        std::optional< Z3VerifyResult > VerifyOverProducts(
-            const Expr &lhs, const Expr &rhs, const std::vector< std::string > &var_names, uint32_t bitwidth,
-            const Z3VerificationSettings &settings
-        ) {
-            const auto both    = Expr::BitwiseXor(CloneExpr(lhs), CloneExpr(rhs));
-            const auto changed = ProductVariables(*both, var_names.size());
-            if (changed.empty()) {
-                return std::nullopt;
-            }
-            return VerifyExprsWithStrategy(
-                *OverProducts(lhs, changed, bitwidth), *OverProducts(rhs, changed, bitwidth), var_names, bitwidth,
-                settings
-            );
-        }
-
         bool ProvedEqual(
             const Expr &lhs, const Expr &rhs, const std::vector< std::string > &var_names, uint32_t bitwidth,
             const CobraPassOptions &options
         ) {
-            const auto direct = VerifyExprsWithStrategy(lhs, rhs, var_names, bitwidth, options.z3_settings);
-            if (direct.equivalent && !direct.unknown) {
+            if (ProveEqualByRingNormalForm(lhs, rhs, bitwidth)) {
                 return true;
             }
-            if (!direct.unknown || options.constant_product_reading == ConstantProductReading::kLinear) {
-                return false;
+            if (options.constant_product_reading != ConstantProductReading::kLinear) {
+                const auto both    = Expr::BitwiseXor(CloneExpr(lhs), CloneExpr(rhs));
+                const auto changed = ProductVariables(*both, var_names.size());
+                if (!changed.empty()) {
+                    const auto ol = OverProducts(lhs, changed, bitwidth);
+                    const auto or_ = OverProducts(rhs, changed, bitwidth);
+                    if (ProveEqualByRingNormalForm(*ol, *or_, bitwidth)) {
+                        return true;
+                    }
+                    const auto proof = VerifyExprsWithStrategy(*ol, *or_, var_names, bitwidth, options.z3_settings);
+                    if (!proof.unknown) {
+                        return proof.equivalent;
+                    }
+                }
             }
-            const auto proof = VerifyOverProducts(lhs, rhs, var_names, bitwidth, options.z3_settings);
-            return proof.has_value() && proof->equivalent && !proof->unknown;
+            const auto direct = VerifyExprsWithStrategy(lhs, rhs, var_names, bitwidth, options.z3_settings);
+            return direct.equivalent && !direct.unknown;
         }
 
         // The fingerprint of the tree a comparison was last read over
@@ -5557,13 +5864,28 @@ namespace cobra {
         // computes, or one built beside it.
         bool ReadComparisonAsLine(
             llvm::ICmpInst *cmp, const MBACandidate &reading, const Expr &condition, uint64_t k,
-            const CobraPassOptions &options, std::mt19937_64 &random
+            const llvm::DominatorTree &dominators, const CobraPassOptions &options, std::mt19937_64 &random
         ) {
             const uint32_t bw   = reading.bitwidth;
             const uint64_t mask = Bitmask(bw);
             auto *first         = reading.leaf_values[0];
             auto *second        = reading.leaf_values[1];
             if (!first->getType()->isIntegerTy(bw) || !second->getType()->isIntegerTy(bw)) {
+                return false;
+            }
+            if (const auto *first_inst = llvm::dyn_cast< llvm::Instruction >(first);
+                first_inst != nullptr && !dominators.dominates(first_inst, cmp))
+            {
+                return false;
+            }
+            if (const auto *second_inst = llvm::dyn_cast< llvm::Instruction >(second);
+                second_inst != nullptr && !dominators.dominates(second_inst, cmp))
+            {
+                return false;
+            }
+            if ((reading.spans_freeze || reading.spans_select)
+                && (!llvm::isGuaranteedNotToBePoison(first) || !llvm::isGuaranteedNotToBePoison(second)))
+            {
                 return false;
             }
             llvm::SmallVector< uint64_t, 16 > points;
@@ -5634,7 +5956,7 @@ namespace cobra {
                     uint64_t at                    = point;
                     for (auto *ti : reading.tree) {
                         auto *op = llvm::dyn_cast< llvm::BinaryOperator >(ti);
-                        if (op == nullptr || computed != nullptr) {
+                        if (op == nullptr || computed != nullptr || !dominators.dominates(op, cmp)) {
                             continue;
                         }
                         const bool forward = op->getOperand(0) == first && op->getOperand(1) == second;
@@ -5700,10 +6022,15 @@ namespace cobra {
             if (!options.z3_verify) {
                 return false;
             }
-            std::vector< llvm::ICmpInst * > comparisons;
+            llvm::SmallVector< llvm::WeakVH, 32 > comparisons;
             for (auto &inst : llvm::instructions(f)) {
                 if (auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(&inst)) {
-                    comparisons.push_back(cmp);
+                    if (options.active_blocks != nullptr
+                        && !options.active_blocks->contains(cmp->getParent()))
+                    {
+                        continue;
+                    }
+                    comparisons.emplace_back(cmp);
                 }
             }
             if (comparisons.empty()) {
@@ -5714,9 +6041,109 @@ namespace cobra {
             // point and the masked equalities, so that a comparison read before
             // them is read again.
             const uint64_t tag = options_tag ^ 0x45514C5245414449ULL;
+            auto cmp_fast_key = [tag](const llvm::ICmpInst *cmp) -> std::optional< uint64_t > {
+                uint64_t h = tag ^ (static_cast< uint64_t >(cmp->getPredicate()) << 48) ^ 0xA5A5A5A55A5A5A5AULL;
+                const auto mix = [&](uint64_t v) {
+                    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+                };
+                llvm::SmallVector< const llvm::Value *, 32 > work{ cmp->getOperand(0), cmp->getOperand(1) };
+                llvm::DenseMap< const llvm::Value *, uint32_t > seen;
+                uint32_t next_id = 0;
+                unsigned budget = 48;
+                while (!work.empty()) {
+                    if (budget == 0) {
+                        return std::nullopt;
+                    }
+                    --budget;
+                    const llvm::Value *v = work.pop_back_val();
+                    if (v == nullptr) {
+                        mix(0);
+                        continue;
+                    }
+                    if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(v)) {
+                        mix(0x10000000ULL | ci->getBitWidth());
+                        const auto &ap = ci->getValue();
+                        for (unsigned w = 0; w < ap.getNumWords(); ++w) {
+                            mix(ap.getRawData()[w]);
+                        }
+                        continue;
+                    }
+                    auto [it, inserted] = seen.try_emplace(v, next_id + 1);
+                    if (inserted) {
+                        ++next_id;
+                    }
+                    mix(0x20000000ULL | it->second);
+                    if (!inserted) {
+                        continue;
+                    }
+                    mix(static_cast< uint64_t >(v->getValueID())
+                        | (static_cast< uint64_t >(v->getType()->getScalarSizeInBits()) << 16));
+                    if (const auto *arg = llvm::dyn_cast< llvm::Argument >(v)) {
+                        mix(0x30000000ULL | arg->getArgNo());
+                    } else if (const auto *inst = llvm::dyn_cast< llvm::Instruction >(v)) {
+                        // Never stamp a fast key when the expression reaches a PHI or call/intrinsic
+                        // (e.g. `fshl`, `bswap`, `abs`), because upstream simplifications below them
+                        // can collapse the comparison to 1 variable on a later pass run.
+                        if (llvm::isa< llvm::PHINode, llvm::CallBase >(inst)) {
+                            return std::nullopt;
+                        }
+                        mix(static_cast< uint64_t >(inst->getOpcode()) | (static_cast< uint64_t >(inst->getNumUses()) << 16)
+                            | (static_cast< uint64_t >(inst->getNumOperands()) << 40));
+                        if (llvm::isa< llvm::BinaryOperator, llvm::CastInst, llvm::SelectInst, llvm::FreezeInst >(inst)) {
+                            for (const llvm::Value *op : inst->operands()) {
+                                work.push_back(op);
+                            }
+                        } else {
+                            // Deterministic 1-hop fingerprint for leaf instructions (e.g. loads).
+                            for (const llvm::Value *op : inst->operands()) {
+                                if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(op)) {
+                                    mix(ci->getLimitedValue());
+                                } else if (const auto *op_arg = llvm::dyn_cast< llvm::Argument >(op)) {
+                                    mix(0x40000000ULL | op_arg->getArgNo());
+                                } else if (op != nullptr) {
+                                    auto [oit, oins] = seen.try_emplace(op, next_id + 1);
+                                    if (oins) {
+                                        ++next_id;
+                                    }
+                                    mix(0x50000000ULL | oit->second);
+                                }
+                            }
+                        }
+                    }
+                }
+                return h;
+            };
             std::mt19937_64 random(0x4C494E4553ULL);
             bool changed = false;
-            for (auto *cmp : comparisons) {
+            for (const llvm::WeakVH &handle : comparisons) {
+                auto *cmp = llvm::dyn_cast_or_null< llvm::ICmpInst >(handle);
+                if (cmp == nullptr || cmp->use_empty() || !dominators.isReachableFromEntry(cmp->getParent())) {
+                    continue;
+                }
+                const std::optional< uint64_t > fast_key = cmp_fast_key(cmp);
+                if (fast_key.has_value()) {
+                    if (auto *node = cmp->getMetadata(kEqualityReadMD); node != nullptr && node->getNumOperands() == 1) {
+                        if (auto *seen = llvm::mdconst::dyn_extract< llvm::ConstantInt >(node->getOperand(0));
+                            seen != nullptr && seen->getZExtValue() == *fast_key)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                const auto mark_cmp_fast_done = [&] {
+                    if (!fast_key.has_value()) {
+                        return;
+                    }
+                    cmp->setMetadata(
+                        kEqualityReadMD,
+                        llvm::MDNode::get(
+                            cmp->getContext(),
+                            { llvm::ConstantAsMetadata::get(
+                                llvm::ConstantInt::get(llvm::Type::getInt64Ty(cmp->getContext()), *fast_key)
+                            ) }
+                        )
+                    );
+                };
                 auto predicate = cmp->getPredicate();
                 auto *constant = llvm::dyn_cast< llvm::ConstantInt >(cmp->getOperand(1));
                 auto *tested   = llvm::dyn_cast< llvm::Instruction >(cmp->getOperand(0));
@@ -5767,6 +6194,7 @@ namespace cobra {
                 if (constant == nullptr || tested == nullptr || !tested->getType()->isIntegerTy()
                     || tested->getType()->getIntegerBitWidth() > 64)
                 {
+                    mark_cmp_fast_done();
                     continue;
                 }
                 auto candidates = ExpandMbaCandidate(
@@ -5812,6 +6240,7 @@ namespace cobra {
                     || reading->leaf_values.size() != 1)
                 {
                     if (pair == nullptr) {
+                        mark_cmp_fast_done();
                         continue;
                     }
                     const uint64_t key = EqualityReadKey(pair->fingerprint, tag ^ 2);
@@ -5836,7 +6265,8 @@ namespace cobra {
                     const uint64_t pair_k =
                         constant->getValue().zextOrTrunc(64).getZExtValue() & Bitmask(pair->bitwidth);
                     if (auto condition = ComparedWith(*pair->expr, predicate, pair_k);
-                        condition != nullptr && ReadComparisonAsLine(cmp, *pair, *condition, pair_k, options, random))
+                        condition != nullptr
+                        && ReadComparisonAsLine(cmp, *pair, *condition, pair_k, dominators, options, random))
                     {
                         changed = true;
                     }
@@ -5849,6 +6279,9 @@ namespace cobra {
                 if (const auto *leaf_inst = llvm::dyn_cast< llvm::Instruction >(leaf);
                     leaf_inst != nullptr && !dominators.dominates(leaf_inst, cmp))
                 {
+                    continue;
+                }
+                if ((reading->spans_freeze || reading->spans_select) && !llvm::isGuaranteedNotToBePoison(leaf)) {
                     continue;
                 }
                 const uint64_t key = EqualityReadKey(reading->fingerprint, tag);
@@ -5914,6 +6347,31 @@ namespace cobra {
                         }
                     }
                 }
+                const auto passes_equality_probes = [mask, bw](const Expr &cond, uint64_t pt, bool unequal) {
+                    std::vector< uint64_t > arg(1, pt & mask);
+                    const uint64_t at_pt = EvalExpr(cond, arg, bw) & 1;
+                    if (at_pt != (unequal ? 0ULL : 1ULL)) {
+                        return false;
+                    }
+                    const uint64_t probes[] = {
+                        (pt ^ 1ULL) & mask,
+                        (pt + 1ULL) & mask,
+                        (pt - 1ULL) & mask,
+                        0ULL,
+                        mask,
+                        0x5555555555555555ULL & mask,
+                    };
+                    for (const uint64_t x : probes) {
+                        if (x == (pt & mask)) {
+                            continue;
+                        }
+                        arg[0] = x;
+                        if ((EvalExpr(cond, arg, bw) & 1) != (unequal ? 1ULL : 0ULL)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
                 const uint32_t leaf_width = leaf->getType()->getIntegerBitWidth();
                 bool rewritten            = false;
                 // Over the products of the value first (`OverProducts`): a hash
@@ -5958,7 +6416,9 @@ namespace cobra {
                     llvm::Instruction *product = nullptr;
                     for (auto *ti : reading->tree) {
                         auto *mul = llvm::dyn_cast< llvm::BinaryOperator >(ti);
-                        if (mul == nullptr || mul->getOpcode() != llvm::Instruction::Mul || reading->tree.size() < 2) {
+                        if (mul == nullptr || mul->getOpcode() != llvm::Instruction::Mul || reading->tree.size() < 2
+                            || !dominators.dominates(mul, cmp))
+                        {
                             continue;
                         }
                         for (unsigned side = 0; side < 2; ++side) {
@@ -5972,6 +6432,9 @@ namespace cobra {
                     }
                     for (const uint64_t point : over_points) {
                         for (const bool unequal : { false, true }) {
+                            if (!passes_equality_probes(*over, point, unequal)) {
+                                continue;
+                            }
                             auto test = Expr::CmpEq(Expr::Variable(0), Expr::Constant(point));
                             if (unequal) {
                                 test = Expr::BitwiseXor(std::move(test), Expr::Constant(1));
@@ -6016,6 +6479,9 @@ namespace cobra {
                         continue;
                     }
                     for (const bool unequal : { false, true }) {
+                        if (!passes_equality_probes(*condition, point, unequal)) {
+                            continue;
+                        }
                         auto test = Expr::CmpEq(Expr::Variable(0), Expr::Constant(point));
                         if (unequal) {
                             test = Expr::BitwiseXor(std::move(test), Expr::Constant(1));
@@ -6196,7 +6662,7 @@ namespace cobra {
         // `select` was.
         bool ReadSelectsUnderTheirDemandedBits(
             llvm::Function &f, llvm::DominatorTree &dominators, const CobraPassOptions &options,
-            uint64_t options_tag
+            uint64_t options_tag, DemandedBitsOracle &demanded_oracle, uint64_t &reader_flags_dropped
         ) {
             if (!options.z3_verify) {
                 return false;
@@ -6204,6 +6670,8 @@ namespace cobra {
             llvm::SmallVector< llvm::WeakVH, 32 > selects;
             for (auto &inst : llvm::instructions(f)) {
                 if (auto *select = llvm::dyn_cast< llvm::SelectInst >(&inst); select != nullptr
+                    && (options.active_blocks == nullptr
+                        || options.active_blocks->contains(select->getParent()))
                     && select->getType()->isIntegerTy() && select->getType()->getIntegerBitWidth() <= 64
                     && select->getType()->getIntegerBitWidth() > 1 && select->getTrueValue() != select->getFalseValue()
                     && llvm::isa< llvm::Instruction >(select->getTrueValue())
@@ -6407,13 +6875,26 @@ namespace cobra {
                                  << llvm::utohexstr(bits) << ", kept the " << (keep_true ? "true" : "false")
                                  << " arm)\n";
                 }
+                llvm::SmallVector< llvm::Instruction *, 8 > select_readers;
                 if (partial.empty()) {
+                    for (llvm::User *user : select->users()) {
+                        if (auto *reader = llvm::dyn_cast< llvm::Instruction >(user)) {
+                            select_readers.push_back(reader);
+                        }
+                    }
                     select->replaceAllUsesWith(keep);
                     select->eraseFromParent();
                 } else {
                     for (llvm::Use *use : partial) {
+                        if (auto *reader = llvm::dyn_cast< llvm::Instruction >(use->getUser())) {
+                            select_readers.push_back(reader);
+                        }
                         use->set(keep);
                     }
+                }
+                demanded_oracle.Invalidate();
+                if (!select_readers.empty()) {
+                    reader_flags_dropped += DropAssumptionsOfReaders(select_readers, demanded_oracle);
                 }
                 llvm::RecursivelyDeleteTriviallyDeadInstructions(other, nullptr, nullptr, [&](llvm::Value *gone) {
                     never_undef.erase(gone);
@@ -6429,6 +6910,9 @@ namespace cobra {
 
     llvm::PreservedAnalyses
     CobraPass::run(llvm::Function &f, llvm::FunctionAnalysisManager &AM) {
+        if (options_.active_blocks != nullptr && options_.active_blocks->empty()) {
+            return llvm::PreservedAnalyses::all();
+        }
         bool changed = false;
 
         // What this run contributes to the report. It is accumulated locally
@@ -6459,7 +6943,7 @@ namespace cobra {
         const bool armed   = ReadArmsUnderTheirCondition(f, options_.unblock_shared_values);
         const bool widened = WidenExtendedBitwise(f, fn_dominators, options_.unblock_shared_values);
         const bool hoisted = options_.constant_product_reading != ConstantProductReading::kLinear
-            && HoistConstantFactors(f, options_.unblock_shared_values);
+            && HoistConstantFactors(f, fn_dominators, options_.unblock_shared_values);
         const bool narrowed = NarrowWideProducts(f, options_.narrow_wide_products);
         if (armed || widened || hoisted || narrowed) {
             changed = true;
@@ -6506,7 +6990,7 @@ namespace cobra {
         auto candidates = DetectMbaCandidates(
             f, options_.min_ast_size, options_.max_vars, options_tag, options_.cost_model,
             options_.max_tree_nodes, demanded, options_.read_conditions,
-            options_.cut_wide_roots ? options_.max_recut_nodes : 0
+            options_.cut_wide_roots ? options_.max_recut_nodes : 0, options_.active_blocks
         );
         stats.detect_nanoseconds += since(detect_begin);
         stats.detected = candidates.size();
@@ -6523,14 +7007,40 @@ namespace cobra {
 
         auto &cache = SharedOutcomeCache();
 
+        // The oracle's dominator tree: built once per run (the pass never changes CFG).
+        const llvm::DominatorTree *dominators = &demanded_bits.Dominators();
+        const auto declined_loop_carried_candidate = [&](const MBACandidate &c) -> bool {
+            if (!options_.skip_loop_carried_phis || c.root == nullptr || c.tree_size <= 16) {
+                return false;
+            }
+            if (!TouchesLoopCarriedPhi(c, *dominators)) {
+                return false;
+            }
+            const uint32_t mask = ConsumerMask(c.root);
+            return (mask & (ConsumerBit(CandidateConsumer::kPointerOffset)
+                            | ConsumerBit(CandidateConsumer::kCompared))) == 0;
+        };
+
         // Every queued candidate's key, parallel to `candidates`, and the
         // candidates handed to the workers as they are queued (`Speculation`).
         auto &speculation    = Speculation::Instance();
         const uint64_t run_id = speculation.Enabled() ? speculation.BeginRun() : 0;
         std::vector< std::string > keys;
+        llvm::DenseMap< const llvm::Instruction *, llvm::SmallVector< std::string, 8 > > seen_root_keys;
         const auto queue_key = [&](const MBACandidate &queued) {
             keys.push_back(CandidateKey(queued, options_));
-            if (speculation.Enabled() && queued.expr != nullptr && !cache.Find(keys.back()).has_value()) {
+            if (queued.root != nullptr) {
+                auto &root_keys = seen_root_keys[queued.root];
+                if (!llvm::is_contained(root_keys, keys.back())) {
+                    root_keys.push_back(keys.back());
+                }
+            }
+            if (speculation.Enabled()
+                && (queued.node_limit == 0 || queued.boundary_cut || IsSharedCutLimit(queued.node_limit))
+                && queued.expr != nullptr && queued.root != nullptr && !queued.root->use_empty()
+                && !declined_loop_carried_candidate(queued)
+                && !cache.Find(keys.back()).has_value())
+            {
                 const uint32_t budget = Budget(queued, options_);
                 if (speculation.Submit(keys.back(), queued, options_, budget, run_id)) {
                     ++stats.background_submitted;
@@ -6565,8 +7075,6 @@ namespace cobra {
         // it - the pass never touches the control flow - and the instructions
         // earlier rewrites of this run left without readers, which stay in the
         // function until the run ends.
-        // The oracle's: built once per run, and the control flow never changes.
-        const llvm::DominatorTree *dominators = &demanded_bits.Dominators();
         llvm::DenseSet< const llvm::Instruction * > retired;
         // Rewrites applied so far in this run, and the roots they replaced.
         uint64_t rewrites_this_run = 0;
@@ -6785,11 +7293,12 @@ namespace cobra {
             //
             // Every list is built before any is queued: pushing can
             // reallocate `candidates`, and `cand` is a reference into it.
-            const auto requeue_retries = [&] {
+            const auto requeue_retries = [&](bool allow_recuts = true) {
                 const bool full_root      = cand.node_limit == 0;
                 const bool boolean_groups = cand.node_limit == kBooleanCutLimit && options_.affine_reading;
                 const bool more_shared    = IsSharedCutLimit(cand.node_limit);
-                const bool more_recut     = cand.node_limit > 0 && cand.node_limit < options_.max_recut_nodes;
+                const bool more_recut     = allow_recuts
+                    && cand.node_limit > 0 && cand.node_limit < options_.max_recut_nodes;
                 // Only full roots start retry ladders; shared-cut and recut rungs advance
                 // strictly along their own ladder without cross-spawning other cut families.
                 if (!full_root && !boolean_groups && !more_shared && !more_recut) {
@@ -6839,7 +7348,7 @@ namespace cobra {
 
                 const auto sum_begin = std::chrono::steady_clock::now();
                 std::vector< MBACandidate > groups;
-                if (slices.empty() && (full_root || boolean_groups)) {
+                if (allow_recuts && slices.empty() && (full_root || boolean_groups)) {
                     ++stats.sum_group_roots;
                     groups = SumGroupSliceMbaCandidates(
                         cand, options_.min_ast_size, options_.max_vars, options_tag,
@@ -6880,11 +7389,12 @@ namespace cobra {
                 }
 #endif
 
+                const auto boundary_begin = std::chrono::steady_clock::now();
                 auto boundary = full_root ? BoundaryCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
-                stats.boundary_nanoseconds += since(retry_begin);
+                stats.boundary_nanoseconds += since(boundary_begin);
                 const auto shared_begin = std::chrono::steady_clock::now();
                 auto shared = (full_root || more_shared) ? SharedCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_.max_shared_cuts,
@@ -6938,10 +7448,12 @@ namespace cobra {
                     options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
                 const auto recut_begin = std::chrono::steady_clock::now();
-                auto recuts = (full_root || more_recut) ? RecutMbaCandidate(
-                    cand, options_.min_ast_size, options_.max_vars, options_.max_recut_nodes,
-                    options_.max_recut_vars, options_tag, options_.cost_model, demanded
-                ) : std::vector< MBACandidate >{};
+                auto recuts = (allow_recuts && (full_root || more_recut))
+                    ? RecutMbaCandidate(
+                        cand, options_.min_ast_size, options_.max_vars, options_.max_recut_nodes,
+                        options_.max_recut_vars, options_tag, options_.cost_model, demanded
+                    )
+                    : std::vector< MBACandidate >{};
                 stats.recut_nanoseconds += since(recut_begin);
                 const auto inner_begin = std::chrono::steady_clock::now();
 
@@ -6959,112 +7471,61 @@ namespace cobra {
                     options_.cut_wide_roots ? options_.max_recut_nodes : 0
                 );
                 stats.inner_nanoseconds += since(inner_begin);
-                for (auto &cut : slices) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kSlice);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
+                const auto push_cut = [&](MBACandidate &cut, CandidateOrigin origin, bool defer_parent) {
+                    if (!attempted.insert({ cut.root, cut.node_limit }).second) {
+                        return;
                     }
+                    // Deduplicate identical CandidateKeys on the same root across
+                    // non-ladder cut families (BoundaryCut / ExtensionCut / etc.).
+                    // Never drop kRecut or kSharedCut rungs here, as doing so
+                    // stops their ladder from advancing to subsequent rungs.
+                    if (origin != CandidateOrigin::kRecut && origin != CandidateOrigin::kSharedCut
+                        && cut.expr != nullptr && cut.root != nullptr)
+                    {
+                        const std::string cut_key = CandidateKey(cut, options_);
+                        auto &root_keys = seen_root_keys[cut.root];
+                        if (llvm::is_contained(root_keys, cut_key)) {
+                            return;
+                        }
+                        root_keys.push_back(cut_key);
+                    }
+                    queue_key(cut);
+                    candidates.push_back(std::move(cut));
+                    origins.push_back(origin);
+                    if (defer_parent && options_.retry_undecided_roots) {
+                        deferred.Queue(candidates.size() - 1, index);
+                    }
+                    ++stats.requeued;
+                };
+                for (auto &cut : slices) {
+                    push_cut(cut, CandidateOrigin::kSlice, true);
                 }
                 for (auto &cut : groups) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kSumGroup);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(cut, CandidateOrigin::kSumGroup, true);
                 }
                 for (auto &cut : boolean) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kBooleanCut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
-                }
-                for (auto &cut : boundary) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kBoundaryCut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(cut, CandidateOrigin::kBooleanCut, true);
                 }
                 for (auto &cut : shared) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kSharedCut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(cut, CandidateOrigin::kSharedCut, true);
+                }
+                for (auto &cut : boundary) {
+                    push_cut(cut, CandidateOrigin::kBoundaryCut, true);
                 }
                 for (auto &cut : shifted) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kBoundaryCut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(cut, CandidateOrigin::kBoundaryCut, true);
                 }
                 for (auto &cut : readers) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kBoundaryCut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(cut, CandidateOrigin::kBoundaryCut, true);
                 }
                 for (auto &cut : extension) {
-                    if (attempted.insert({ cut.root, cut.node_limit }).second) {
-                        queue_key(cut);
-                        candidates.push_back(std::move(cut));
-                        origins.push_back(CandidateOrigin::kSharedCut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(cut, CandidateOrigin::kSharedCut, true);
                 }
                 for (auto &recut : recuts) {
-                    if (attempted.insert({ recut.root, recut.node_limit }).second) {
-                        queue_key(recut);
-                        candidates.push_back(std::move(recut));
-                        origins.push_back(CandidateOrigin::kRecut);
-                        if (options_.retry_undecided_roots) {
-                            deferred.Queue(candidates.size() - 1, index);
-                        }
-                        ++stats.requeued;
-                    }
+                    push_cut(recut, CandidateOrigin::kRecut, true);
                 }
                 for (auto &inner : inners) {
-                    if (attempted.insert({ inner.root, inner.node_limit }).second) {
-                        queue_key(inner);
-                        candidates.push_back(std::move(inner));
-                        origins.push_back(CandidateOrigin::kInnerRoot);
-                        ++stats.requeued;
-                    }
+                    push_cut(inner, CandidateOrigin::kInnerRoot, false);
                 }
                 stats.ladder_nanoseconds += since(retry_begin);
             };
@@ -7075,9 +7536,9 @@ namespace cobra {
             const unsigned variables = static_cast< unsigned >(
                 std::min< size_t >(cand.var_names.size(), CobraStatistics::kMaxVariableRow)
             );
-            // Asked unconditionally when the policy needs it: it decides whether a
-            // loop-carried candidate is one of the cheap address-reaching ones.
-            const uint32_t consumers = (classify || options_.skip_loop_carried_phis)
+            // Asked unconditionally when policy or net-cost pricing needs it.
+            const uint32_t consumers =
+                (classify || options_.skip_loop_carried_phis || !PricedByTree(cand, options_))
                 ? ConsumerMask(cand.root)
                 : 0U;
             const auto consumer      = PrimaryConsumer(consumers);
@@ -7087,6 +7548,10 @@ namespace cobra {
             const bool loop_phi = TouchesLoopCarriedPhi(cand, *dominators);
             const bool addresses =
                 (consumers & ConsumerBit(CandidateConsumer::kPointerOffset)) != 0;
+            const bool compares_consumer =
+                (consumers & ConsumerBit(CandidateConsumer::kCompared)) != 0;
+            const bool allow_loop_recuts =
+                !loop_phi || addresses || compares_consumer || cand.tree_size <= 16;
 
             // What this candidate cost, filled in once the solve is done, and
             // added to every row it belongs to when its fate is known.
@@ -7160,10 +7625,37 @@ namespace cobra {
             // pass. See `CobraPassOptions::skip_loop_carried_phis`.
             const bool reaches_an_address =
                 (consumers & ConsumerBit(CandidateConsumer::kPointerOffset)) != 0;
-            if (loop_phi && options_.skip_loop_carried_phis && !reaches_an_address) {
+            if (loop_phi && options_.skip_loop_carried_phis && !reaches_an_address
+                && !compares_consumer && cand.tree_size > 16)
+            {
                 ++stats.declined_loop_carried;
                 pass_by();
                 account(false);
+                // Even when the outer loop-carried root is declined, expose its inner
+                // roots so non-loop-carried MBAs nested beneath a loop PHI still simplify.
+                if (cand.node_limit == 0 && !cand.inner_roots.empty()) {
+                    llvm::SmallVector< llvm::Instruction *, 8 > fresh;
+                    for (auto *inner : cand.inner_roots) {
+                        if (!attempted.contains({ inner, 0u })) {
+                            fresh.push_back(inner);
+                        }
+                    }
+                    if (!fresh.empty()) {
+                        auto inners = ExpandMbaCandidate(
+                            fresh, options_.min_ast_size, options_.max_vars, options_tag,
+                            options_.cost_model, options_.max_tree_nodes, demanded,
+                            options_.cut_wide_roots ? options_.max_recut_nodes : 0
+                        );
+                        for (auto &inner : inners) {
+                            if (attempted.insert({ inner.root, inner.node_limit }).second) {
+                                queue_key(inner);
+                                candidates.push_back(std::move(inner));
+                                origins.push_back(CandidateOrigin::kInnerRoot);
+                                ++stats.requeued;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -7175,7 +7667,7 @@ namespace cobra {
                 ++stats.declined_no_expression;
                 account(false);
                 record_rejection();
-                requeue_retries();
+                requeue_retries(allow_loop_recuts);
                 continue;
             }
 
@@ -7185,10 +7677,12 @@ namespace cobra {
             OutcomeCache::Entry outcome;
             bool served_from_cache = false;
             auto verdict           = SolveVerdict::kUnsolved;
-            const auto solve_begin = std::chrono::steady_clock::now();
+            const auto settle_begin = std::chrono::steady_clock::now();
             if (speculation.Enabled()) {
                 speculation.Settle(key, stats);
             }
+            const uint64_t settle_ns = since(settle_begin);
+            const auto solve_begin = std::chrono::steady_clock::now();
             if (auto cached = cache.Find(key)) {
                 ++NumOutcomeCacheHits;
                 outcome           = std::move(*cached);
@@ -7204,11 +7698,12 @@ namespace cobra {
                     stats.resolved_after_eviction_nanoseconds += since(solve_begin);
                 }
             }
-            spent = since(solve_begin);
+            const uint64_t lookup_or_solve_ns = since(solve_begin);
+            spent = settle_ns + lookup_or_solve_ns;
             stats.solve_nanoseconds += spent;
             if (served_from_cache) {
                 ++stats.cache_hits;
-                stats.cache_nanoseconds += spent;
+                stats.cache_nanoseconds += lookup_or_solve_ns;
                 if (outcome == nullptr) {
                     ++stats.rejected_cached;
                 }
@@ -7270,7 +7765,7 @@ namespace cobra {
                 // shape that led nowhere is recorded on the root.
                 account(false);
                 record_rejection();
-                requeue_retries();
+                requeue_retries(allow_loop_recuts);
                 continue;
             }
 
@@ -7284,7 +7779,7 @@ namespace cobra {
                 ++stats.rejected_unverified;
                 left_for_later = true;
                 account(false);
-                requeue_retries();
+                requeue_retries(allow_loop_recuts);
                 continue;
             }
 
@@ -7301,6 +7796,96 @@ namespace cobra {
             }
             if (!real_vars.empty() && !identity) {
                 var_map = positions;
+            }
+
+            const bool by_tree        = PricedByTree(cand, options_);
+            const uint32_t budget     = Budget(cand, options_);
+            const uint32_t tree_budget =
+                ReadWiderThanItsRoot(cand) && cand.own_width_tree_size != 0 ? cand.own_width_tree_size
+                                                                            : cand.tree_size;
+            const size_t rebuilt_gep  = ByteGepOf(cand.root) != nullptr ? 1 : 0;
+            const bool is_addr_or_cmp = addresses || compares_consumer;
+            const bool for_readers_pre = !cand.reader_uses.empty();
+
+            // Pre-rebuild over-budget check: under `kTreeInstructions`, every op is
+            // either emitted or reused (and counted in `charged`), so a cached outcome
+            // whose observed minimum IR op floor already meets/exceeds `budget` cannot
+            // fit and skips `ReconstructIr` completely.
+            if (by_tree) {
+                const uint32_t floor_ops =
+                    outcome->observed_min_ops.value.load(std::memory_order_relaxed);
+                if (floor_ops != UINT32_MAX
+                    && static_cast< size_t >(floor_ops) + cand.sum_residual.size() + rebuilt_gep >= budget)
+                {
+                    ++NumSkippedCost;
+                    ++stats.rejected_budget;
+                    if (served_from_cache) {
+                        ++stats.cached_over_budget;
+                    } else {
+                        ++stats.proved_over_budget;
+                        stats.proved_over_budget_nanoseconds += spent;
+                    }
+                    account(false);
+                    record_rejection();
+                    requeue_retries(/*allow_recuts=*/allow_loop_recuts);
+                    continue;
+                }
+            }
+
+            // Under `kDyingInstructions`, compute exact commit-time `live_dying`
+            // (exclusively removable instructions in `cand.tree`, ignoring already
+            // replaced/retired roots, empty when replacing only `reader_uses`).
+            llvm::SmallPtrSet< const llvm::Instruction *, 32 > live_dying;
+            if (!by_tree && !for_readers_pre) {
+                live_dying.insert(cand.root);
+                for (bool growing = true; growing;) {
+                    growing = false;
+                    for (const auto *ti : cand.tree) {
+                        if (live_dying.contains(ti) || retired.contains(ti) || replaced_roots.contains(ti)) {
+                            continue;
+                        }
+                        const bool only_dead_users = llvm::all_of(ti->users(), [&](const llvm::User *u) {
+                            const auto *ui = llvm::dyn_cast< llvm::Instruction >(u);
+                            return ui != nullptr
+                                && (live_dying.contains(ui) || retired.contains(ui)
+                                    || replaced_roots.contains(ui));
+                        });
+                        if (only_dead_users) {
+                            live_dying.insert(ti);
+                            growing = true;
+                        }
+                    }
+                }
+            }
+            if (!by_tree) {
+                const uint32_t floor_ops =
+                    outcome->observed_min_ops.value.load(std::memory_order_relaxed);
+                const size_t guaranteed_emitted =
+                    cand.sum_residual.size() + rebuilt_gep
+                    + (cand.slice_extension != SliceExtension::kNone ? 1 : 0);
+                const bool guaranteed_over =
+                    !is_addr_or_cmp && guaranteed_emitted > 0 && guaranteed_emitted >= live_dying.size()
+                    && guaranteed_emitted >= tree_budget;
+                // When replacing only `reader_uses` (`live_dying.empty()`), `strict_shrink` is
+                // impossible and `zero_add_fold` requires a zero-op atom; if `observed_min_ops`
+                // already meets/exceeds `tree_budget`, `shared_tree_collapse` is impossible too.
+                const bool reader_floor_over =
+                    for_readers_pre && floor_ops != UINT32_MAX && floor_ops > 0
+                    && static_cast< size_t >(floor_ops) + cand.sum_residual.size() + rebuilt_gep >= tree_budget;
+                if (guaranteed_over || reader_floor_over) {
+                    ++NumSkippedCost;
+                    ++stats.rejected_budget;
+                    if (served_from_cache) {
+                        ++stats.cached_over_budget;
+                    } else {
+                        ++stats.proved_over_budget;
+                        stats.proved_over_budget_nanoseconds += spent;
+                    }
+                    account(false);
+                    record_rejection();
+                    requeue_retries(/*allow_recuts=*/allow_loop_recuts);
+                    continue;
+                }
             }
 
             const auto rebuild_begin = std::chrono::steady_clock::now();
@@ -7349,13 +7934,6 @@ namespace cobra {
             // deep (`NeverUndef`), so this rarely costs anything.
             std::vector< uint32_t > reads(cand.leaf_values.size(), 0);
             if (outcome->boolean_reading) {
-                // Built with each distinct sub-expression once (`ReconstructIr`'s
-                // `condition_forms`), so a leaf is read once per distinct reader:
-                // the reading of a `select` spells its else arm twice and a
-                // condition put back over its values repeats what they share,
-                // and counted per occurrence such a leaf would be frozen for
-                // reads the IR never makes - and, frozen, match no instruction
-                // the function already holds.
                 std::vector< const Expr * > distinct;
                 std::unordered_multimap< size_t, const Expr * > seen;
                 llvm::SmallVector< const Expr *, 32 > pending{ outcome->expr.get() };
@@ -7503,8 +8081,6 @@ namespace cobra {
             // whole cone beneath it, and expanding it into a polynomial reads as
             // progress. Pricing it in instructions is what the rewrite is really
             // worth; which instructions count is the caller's call.
-            const bool by_tree    = PricedByTree(cand, options_);
-            const uint32_t budget = Budget(cand, options_);
             llvm::SmallVector< llvm::Instruction *, 16 > emitted;
             const auto discard_rewrite = [&] {
                 for (auto *dead : llvm::reverse(emitted)) {
@@ -7517,6 +8093,9 @@ namespace cobra {
             llvm::Value *new_val = nullptr;
             size_t charged       = 0;
             size_t cost          = 0;
+            bool fits_budget     = false;
+            const uint32_t effective_budget =
+                by_tree ? budget : static_cast< uint32_t >(live_dying.size());
             // With `two_valued_selects` the rewrite is built with its two-valued
             // terms as `select`s first, and where that is over the budget - the
             // arithmetic was there to read, and the `select` is not - built again
@@ -7609,50 +8188,77 @@ namespace cobra {
                     }
                 }
 
+                // A condition root (`read_conditions`) was read as the 0 or 1 its
+                // comparison yields, at the width of what it compares, and proved on
+                // that one bit. Convert back to `i1` here before gathering `emitted`
+                // so any `trunc` is priced within the budget and any newly-built wide
+                // cast that becomes dead is cleaned up immediately.
+                if (new_val != nullptr && cand.root->getType()->isIntegerTy(1)
+                    && !new_val->getType()->isIntegerTy(1))
+                {
+                    llvm::Value *bit = nullptr;
+                    if (auto *cast = llvm::dyn_cast< llvm::CastInst >(new_val);
+                        cast != nullptr
+                        && (cast->getOpcode() == llvm::Instruction::ZExt
+                            || cast->getOpcode() == llvm::Instruction::SExt)
+                        && cast->getOperand(0)->getType()->isIntegerTy(1))
+                    {
+                        bit     = cast->getOperand(0);
+                        new_val = bit;
+                        if (cast->use_empty() && reuse.created.contains(cast)) {
+                            reuse.created.erase(cast);
+                            cast->eraseFromParent();
+                        }
+                    } else {
+                        new_val = builder.CreateTrunc(new_val, cand.root->getType(), "cobra.cond");
+                    }
+                }
+
                 for (auto it = kAtFront ? block->begin() : std::next(kMark); &*it != cand.root;
                      ++it)
                 {
                     emitted.push_back(&*it);
                 }
 
-                // An instruction the rewrite reads is priced like one it builds
-                // wherever the cost model would have counted it gone. Measured on
-                // the whole expression that is every one of them: the expression
-                // after the rewrite is what it built and what it read, whoever
-                // computed the latter first. Measured on what the rewrite removes,
-                // it is the ones that were going to disappear - with this root, or
-                // with one an earlier rewrite replaced - and now stay; one the rest
-                // of the function keeps alive regardless costs nothing to read.
-                //
-                // And the budget and the price count the same instructions. What
-                // a rewrite reads keeps alive what is under it, and the budget
-                // counted those too: reading `and (trunc x), 1` keeps the `trunc`.
-                // For a root read wider than its type the budget is the tree read
-                // at the root's own width, whose instructions the wide reading
-                // can take for leaves - the `trunc` again, a leaf to it. Priced on
-                // the instructions read alone, a rewrite that read a narrow
-                // `xor`'s own `and` back and put the same `xor` around it, its
-                // operands swapped, came in at two against three; InstCombine
-                // swapped them back and the next run rewrote it again, and so did
-                // an `or disjoint` rebuilt as the `add` InstCombine turns back
-                // into it, and an `xor` rebuilt as itself against an own-width
-                // tree of eleven. So the price is what the rewrite builds, and
-                // every instruction the budget counted that the rewrite keeps:
-                // what it reads, what it builds on, and below those, down to what
-                // the budget does not count.
-                charged = 0;
+                // Record minimum base op floor for future pre-rebuild over-budget skips.
+                if (!freeze_leaves && cand.sum_residual.empty()
+                    && cand.slice_extension == SliceExtension::kNone && !ReadWiderThanItsRoot(cand)
+                    && !cand.root->getType()->isIntegerTy(1))
                 {
-                    const auto &budgeted = !by_tree ? cand.dying
-                        : ReadWiderThanItsRoot(cand) && cand.own_width_tree_size != 0
+                    uint32_t leaf_casts_needed = 0;
+                    for (size_t li = 0; li < cand.leaf_values.size(); ++li) {
+                        if (reads[li] != 0
+                            && !cand.leaf_values[li]->getType()->isIntegerTy(cand.bitwidth))
+                        {
+                            ++leaf_casts_needed;
+                        }
+                    }
+                    const uint32_t total_ops =
+                        static_cast< uint32_t >(emitted.size() + reuse.reused.size());
+                    const uint32_t base_ops =
+                        total_ops > leaf_casts_needed ? (total_ops - leaf_casts_needed) : 0U;
+                    uint32_t prev = outcome->observed_min_ops.value.load(std::memory_order_relaxed);
+                    while (base_ops < prev
+                           && !outcome->observed_min_ops.value.compare_exchange_weak(
+                               prev, base_ops, std::memory_order_relaxed
+                           ))
+                    {}
+                }
+
+                charged = 0;
+                llvm::SmallPtrSet< const llvm::Instruction *, 32 > kept;
+                {
+                    const auto &budgeted =
+                        ReadWiderThanItsRoot(cand) && cand.own_width_tree_size != 0
                         ? cand.own_width_tree
                         : cand.priced_tree;
-                    const llvm::SmallPtrSet< const llvm::Instruction *, 32 > counted(
-                        budgeted.begin(), budgeted.end()
-                    );
+                    llvm::SmallPtrSet< const llvm::Instruction *, 32 > counted;
+                    if (by_tree) {
+                        counted.insert(budgeted.begin(), budgeted.end());
+                    }
                     const llvm::SmallPtrSet< const llvm::Instruction *, 16 > built(
                         emitted.begin(), emitted.end()
                     );
-                    llvm::SmallPtrSet< const llvm::Instruction *, 32 > kept;
                     llvm::SmallVector< const llvm::Instruction *, 16 > work;
                     // The root itself goes, whatever reads it back round a loop.
                     const auto keep = [&](const llvm::Value *value, bool always) {
@@ -7662,8 +8268,9 @@ namespace cobra {
                         {
                             return;
                         }
-                        const bool priced = always || counted.contains(inst)
-                            || (!by_tree && retired.contains(inst));
+                        const bool priced = always
+                            || (by_tree ? counted.contains(inst)
+                                        : (live_dying.contains(inst) || retired.contains(inst)));
                         if (priced && kept.insert(inst).second) {
                             work.push_back(inst);
                         }
@@ -7685,23 +8292,136 @@ namespace cobra {
                     }
                     charged = kept.size();
                 }
-                // A `ptradd` root is rebuilt below as one `getelementptr` over the
-                // sum proved, and the chain it replaces was counted with its
-                // `getelementptr`s: that one is part of the rewrite too. Left out,
-                // a chain `gep (gep p, 2*i), 2 + v` came in at three against four
-                // as `gep p, -2*~i + v` - the same four instructions - and
-                // InstCombine split it back into the chain the next run read again.
-                const size_t rebuilt_gep = ByteGepOf(cand.root) != nullptr ? 1 : 0;
                 cost = emitted.size() + charged + rebuilt_gep;
+                auto is_non_pow2_mul = [](const llvm::Instruction *inst) {
+                    if (inst->getOpcode() != llvm::Instruction::Mul) {
+                        return false;
+                    }
+                    for (unsigned op = 0; op < 2; ++op) {
+                        if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(op))) {
+                            const uint64_t v = ci->getZExtValue();
+                            if (v == 0 || (v & (v - 1)) == 0) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                };
+                if (by_tree) {
+                    fits_budget = cost < budget;
+                    // Reject marginal rewrites that trade cheap ALU ops for extra
+                    // non-power-of-2 multiplies (e.g., distributing `c * (b + p1)`
+                    // into `c*b + c*p1` instead of keeping `c * bb`).
+                    if (fits_budget && cost + 2 >= budget) {
+                        size_t new_muls = 0;
+                        for (const auto *inst : emitted) {
+                            if (is_non_pow2_mul(inst)) {
+                                ++new_muls;
+                            }
+                        }
+                        if (new_muls > 0) {
+                            size_t tree_muls = 0;
+                            for (const auto *inst : cand.tree) {
+                                if (is_non_pow2_mul(inst)) {
+                                    ++tree_muls;
+                                }
+                            }
+                            if (new_muls > tree_muls) {
+                                fits_budget = false;
+                            }
+                        }
+                    }
+                } else {
+                    const size_t added_insns = emitted.size() + rebuilt_gep;
+                    const size_t removed_insns =
+                        live_dying.size() > charged ? (live_dying.size() - charged) : 0;
+                    size_t new_muls = 0;
+                    bool all_new_muls_const = true;
+                    for (const auto *inst : emitted) {
+                        if (is_non_pow2_mul(inst)) {
+                            ++new_muls;
+                            all_new_muls_const = all_new_muls_const
+                                && (llvm::isa< llvm::ConstantInt >(inst->getOperand(0))
+                                    || llvm::isa< llvm::ConstantInt >(inst->getOperand(1)));
+                        }
+                    }
+                    size_t removed_muls = 0;
+                    for (const auto *inst : live_dying) {
+                        if (!kept.contains(inst) && is_non_pow2_mul(inst)) {
+                            ++removed_muls;
+                        }
+                    }
+                    size_t tree_muls = 0;
+                    for (const auto *inst : cand.tree) {
+                        if (is_non_pow2_mul(inst)) {
+                            ++tree_muls;
+                        }
+                    }
+                    const bool mul_ok = new_muls <= removed_muls
+                        || (all_new_muls_const && removed_insns >= added_insns + 3);
+                    const bool strict_shrink = added_insns < removed_insns && mul_ok;
+                    const bool zero_add_fold =
+                        added_insns == 0 && charged == 0 && new_val != nullptr && new_val != cand.root;
+                    // Break shared-DAG deadlocks under `kDyingInstructions`: when two
+                    // roots share an obfuscated MBA sub-tree, neither root alone sees the
+                    // shared sub-tree as dying. Only count non-dying tree instructions as
+                    // potentially recoverable if none of their external users directly pins
+                    // them (store/call/atomic/terminator); instructions directly stored or
+                    // escaped will stay alive regardless, so rewriting at neutral cost
+                    // around them cannot shrink the function.
+                    size_t recoverable_budget = live_dying.size();
+                    if (!for_readers_pre) {
+                        llvm::SmallPtrSet< const llvm::Instruction *, 32 > tree_set(
+                            cand.tree.begin(), cand.tree.end()
+                        );
+                        for (const auto *inst : cand.tree) {
+                            if (live_dying.contains(inst)) {
+                                continue;
+                            }
+                            const bool pinned_externally = llvm::any_of(inst->users(), [&](const llvm::User *u) {
+                                const auto *ui = llvm::dyn_cast< llvm::Instruction >(u);
+                                if (ui == nullptr || tree_set.contains(ui) || retired.contains(ui)
+                                    || replaced_roots.contains(ui))
+                                {
+                                    return false;
+                                }
+                                return llvm::isa< llvm::StoreInst, llvm::CallBase, llvm::ReturnInst,
+                                                  llvm::AtomicRMWInst, llvm::AtomicCmpXchgInst >(ui);
+                            });
+                            if (!pinned_externally) {
+                                ++recoverable_budget;
+                            }
+                        }
+                    } else {
+                        recoverable_budget = tree_budget;
+                    }
+                    const size_t tree_cost = emitted.size() + reuse.reused.size() + rebuilt_gep;
+                    const bool addr_or_cmp_collapse = is_addr_or_cmp
+                        && tree_cost + 2 <= tree_budget && new_muls <= tree_muls
+                        && ((added_insns == 1 && new_muls == 0 && tree_budget >= 3)
+                            || (added_insns <= 2 && new_muls == 0 && tree_budget >= 5)
+                            || (added_insns <= removed_insns && new_muls <= removed_muls
+                                && tree_cost + 3 <= tree_budget));
+                    const bool shared_tree_collapse = addr_or_cmp_collapse
+                        || (tree_cost + 2 <= recoverable_budget
+                            && recoverable_budget > live_dying.size()
+                            && new_muls <= tree_muls
+                            && ((added_insns == 1 && new_muls == 0 && recoverable_budget >= 4)
+                                || (added_insns <= 2 && new_muls == 0 && recoverable_budget >= 6)
+                                || (added_insns <= 2 && all_new_muls_const && recoverable_budget >= 7)
+                                || (added_insns <= 3 && added_insns * 2 <= recoverable_budget
+                                    && recoverable_budget >= 8 && new_muls <= removed_muls)));
+                    fits_budget = strict_shrink || zero_add_fold || shared_tree_collapse;
+                }
                 const bool emitted_select = llvm::any_of(emitted, [](const llvm::Instruction *inst) {
                     return llvm::isa< llvm::SelectInst >(inst);
                 });
-                if (cost < budget || !two_valued || !emitted_select) {
+                if (fits_budget || !two_valued || !emitted_select) {
                     break;
                 }
             }
 
-            if (cost >= budget) {
+            if (!fits_budget) {
                 if (DetectDebug() && std::getenv("COBRA_BOOLEAN_DEBUG") != nullptr) {
                     for (const auto *inst : emitted) {
                         llvm::errs() << "    built" << *inst << "\n";
@@ -7715,7 +8435,7 @@ namespace cobra {
                 LLVM_DEBUG(
                     llvm::dbgs() << "CoBRA: skipping — rewrite emits " << emitted.size()
                                  << " instructions and keeps " << charged
-                                 << " against a budget of " << budget << "\n"
+                                 << " against a budget of " << effective_budget << "\n"
                 );
                 // The one gate the trace could not name. A candidate the search
                 // answered and the budget turned down reads as "solved" beside
@@ -7726,7 +8446,7 @@ namespace cobra {
                 if (DetectDebug()) {
                     llvm::errs() << "cobra: priced out" << *cand.root << "  [cut "
                                  << cand.node_limit << "] -> built " << emitted.size()
-                                 << ", kept " << charged << ", budget " << budget << "\n";
+                                 << ", kept " << charged << ", budget " << effective_budget << "\n";
                 }
                 const uint64_t rebuilding = since(rebuild_begin);
                 stats.rebuild_nanoseconds += rebuilding;
@@ -7740,7 +8460,7 @@ namespace cobra {
                     static uint64_t budget_sequence = 0;
                     const std::string verdict = "over budget: built " + std::to_string(emitted.size())
                         + ", read " + std::to_string(reuse.reused.size()) + " (" + std::to_string(charged)
-                        + " priced), against " + std::to_string(budget);
+                        + " priced), against " + std::to_string(effective_budget);
                     RecordCandidate(
                         SlowReport().directory + "/budget", budget_sequence, f, cand, outcome.get(),
                         since(rebuild_begin) / 1000000, verdict.c_str()
@@ -7758,8 +8478,33 @@ namespace cobra {
                 // millions of identical over-budget rewrites across subsequent pass runs.
                 account(false);
                 record_rejection();
-                requeue_retries();
+                // Budget rejections keep structural cuts (`SharedCut`, `BoundaryCut`,
+                // `InnerRoot`) and allow recuts only for compact non-loop trees.
+                requeue_retries(/*allow_recuts=*/allow_loop_recuts && cand.tree_size <= 16);
                 continue;
+            }
+
+            // For reader-scoped candidates (`ReaderMbaCandidates`), verify at least one
+            // target reader use is still live BEFORE paying for SMT verification or
+            // inflating `stats.solved`.
+            const bool for_readers = !cand.reader_uses.empty();
+            llvm::SmallVector< llvm::Use *, 8 > reader_uses;
+            if (for_readers) {
+                for (llvm::Use *use : cand.reader_uses) {
+                    if (use->get() != cand.root) {
+                        continue;
+                    }
+                    if (const auto *reader = llvm::dyn_cast< llvm::Instruction >(use->getUser());
+                        reader != nullptr && replaced_roots.contains(reader))
+                    {
+                        continue;
+                    }
+                    reader_uses.push_back(use);
+                }
+                if (reader_uses.empty()) {
+                    discard_rewrite();
+                    continue;
+                }
             }
 
             // A slice stands on its claim about the root, proved now that a
@@ -7925,38 +8670,9 @@ namespace cobra {
                     }
                 }
             }
-            // A condition root (`read_conditions`) was read as the 0 or 1 its
-            // comparison yields, at the width of what it compares, and proved on
-            // that one bit. What goes back is a condition again: the comparison
-            // the expression ends in where it ends in one, and the bit itself
-            // otherwise.
-            llvm::Instruction *widened = nullptr;
-            if (cand.root->getType()->isIntegerTy(1) && !new_val->getType()->isIntegerTy(1)) {
-                llvm::IRBuilder<> rebuild(cand.root);
-                llvm::Value *bit = nullptr;
-                if (auto *cast = llvm::dyn_cast< llvm::CastInst >(new_val);
-                    cast != nullptr
-                    && (cast->getOpcode() == llvm::Instruction::ZExt
-                        || cast->getOpcode() == llvm::Instruction::SExt)
-                    && cast->getOperand(0)->getType()->isIntegerTy(1))
-                {
-                    bit     = cast->getOperand(0);
-                    widened = cast;
-                }
-                new_val = bit != nullptr ? bit : rebuild.CreateTrunc(new_val, cand.root->getType());
-            }
             // Proved on the demanded bits only: the root's readers whose flags
             // read the rest must lose them (see `DropAssumptionsOfReaders`).
             llvm::SmallVector< llvm::Instruction *, 8 > root_readers;
-            // A reading for some readers replaces the root in their uses alone
-            // (`ReaderMbaCandidates`), the ones that still read it.
-            llvm::SmallVector< llvm::Use *, 8 > reader_uses;
-            for (llvm::Use *use : cand.reader_uses) {
-                if (use->get() == cand.root) {
-                    reader_uses.push_back(use);
-                }
-            }
-            const bool for_readers = !cand.reader_uses.empty();
             if (cand.demanded_mask != Bitmask(cand.bitwidth)) {
                 if (for_readers) {
                     for (llvm::Use *use : reader_uses) {
@@ -7973,14 +8689,24 @@ namespace cobra {
                 }
             }
             // `propagate_constant_roots`: what reads a root rewritten to a
-            // constant, before the replacement takes its readers.
+            // constant or zero-instruction leaf identity (`MBA(x) -> x`), before
+            // the replacement takes its readers.
             const bool to_constant =
                 options_.propagate_constant_roots && llvm::isa< llvm::ConstantInt >(new_val) && !for_readers;
+            const bool to_identity = options_.propagate_constant_roots && !to_constant && !for_readers
+                && emitted.empty() && rebuilt_gep == 0 && shared_rereads[cand.root] < 2;
             llvm::SmallVector< llvm::Instruction *, 8 > constant_readers;
+            llvm::SmallVector< llvm::Instruction *, 8 > identity_readers;
             if (to_constant) {
                 for (llvm::User *user : cand.root->users()) {
                     if (auto *reader = llvm::dyn_cast< llvm::Instruction >(user)) {
                         constant_readers.push_back(reader);
+                    }
+                }
+            } else if (to_identity) {
+                for (llvm::User *user : cand.root->users()) {
+                    if (auto *reader = llvm::dyn_cast< llvm::Instruction >(user)) {
+                        identity_readers.push_back(reader);
                     }
                 }
             }
@@ -7991,6 +8717,10 @@ namespace cobra {
             } else {
                 cand.root->replaceAllUsesWith(new_val);
                 replaced_roots.insert(cand.root);
+                if (to_identity) {
+                    constant_values.insert(cand.root);
+                    ++shared_rereads[cand.root];
+                }
             }
             // The readers whose operands are all constants now are constants
             // themselves, and so on down the chain. Each is replaced like a
@@ -8000,6 +8730,9 @@ namespace cobra {
             // break - is left alone, and so is every reader that does not fold:
             // those are where what the constant changes is read.
             llvm::SmallVector< llvm::Instruction *, 8 > constant_frontier;
+            if (to_identity) {
+                constant_frontier.append(identity_readers.begin(), identity_readers.end());
+            }
             if (to_constant) {
                 constant_values.insert(cand.root);
                 const llvm::SimplifyQuery query(f.getParent()->getDataLayout());
@@ -8024,13 +8757,6 @@ namespace cobra {
                     constant_values.insert(reader);
                     ++stats.constant_readers_folded;
                 }
-            }
-            // The condition came out of a widening the rewrite built only to
-            // hold it; with the condition itself taken out of it, nobody reads
-            // it. Left behind it would be the one instruction of the rewrite
-            // that computes nothing.
-            if (widened != nullptr && widened->use_empty()) {
-                widened->eraseFromParent();
             }
             // What the oracle knew described the function before the
             // replacement; the walk below asks about the readers after it.
@@ -8208,7 +8934,8 @@ namespace cobra {
 #ifdef COBRA_HAS_Z3
         // Over what the rewrites above left: a `select` whose arms agree on the
         // bits its readers read is either arm.
-        if (ReadSelectsUnderTheirDemandedBits(f, fn_dominators, options_, options_tag)) {
+        if (ReadSelectsUnderTheirDemandedBits(f, fn_dominators, options_, options_tag, demanded_bits,
+                                              stats.reader_flags_dropped)) {
             changed = true;
         }
         // Last: the comparisons that test a tree over one value for equality

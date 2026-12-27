@@ -96,4 +96,23 @@ namespace cobra {
         check_case(0x0AAAAAABULL, 0x15555555ULL, 0x7ULL);
     }
 
+    // Regression test: sparse high bits on an exact identity (`(x & 0xFFFFFFFF) * 0x55555555`)
+    // must NOT be clamped to guessed constants by `BitTableUnary`.
+    TEST(SubtermReading, PreservesExactIdentityWithSparseHighBits) {
+        auto mx   = [] { return Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(0xFFFFFFFFULL)); };
+        auto prod = [&] { return Expr::Mul(mx(), Expr::Constant(0x55555555ULL)); };
+        // `abs(prod) == prod` since MSB(prod) == 0, obfuscated via sign-mask XOR/sub.
+        auto sign_mask = Expr::Negate(Expr::CmpSlt(prod(), Expr::Constant(0)));
+        auto tree      = Expr::Add(Expr::BitwiseXor(prod(), CloneExpr(*sign_mask)), Expr::Negate(std::move(sign_mask)));
+
+        Options opts{ .bitwidth = 64, .max_vars = 2, .spot_check = true };
+        auto answer = ReadAsBitwiseOfSubterms(*tree, 1, 64, opts);
+        ASSERT_NE(answer, nullptr);
+        // Verify on boundary input `x = 0x30000000` where bit 60 of `x * 0x55555555` flips.
+        for (uint64_t x : { 0ULL, 1ULL, 0x30000000ULL, 0xFFFFFFFFULL, 0x12345678ULL }) {
+            ASSERT_EQ(EvalExpr(*tree, { x }, 64), EvalExpr(*answer, { x }, 64)) << "x=" << std::hex << x;
+        }
+        EXPECT_TRUE(IsBetter(ComputeCost(*answer).cost, ComputeCost(*tree).cost));
+    }
+
 } // namespace cobra

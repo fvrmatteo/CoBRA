@@ -113,64 +113,177 @@ namespace cobra {
     ) {
         if (stack.size() < compiled.stack_size) { stack.resize(compiled.stack_size); }
 
-        size_t sp = 0;
+        const uint64_t mask = compiled.mask;
+        const uint32_t bw   = compiled.bitwidth;
+        size_t sp           = 0;
         for (const auto &instr : compiled.program) {
             switch (instr.kind) {
                 case Expr::Kind::kConstant:
                     stack[sp++] = instr.operand;
                     break;
                 case Expr::Kind::kVariable:
-                    stack[sp++] =
-                        var_values[static_cast< size_t >(instr.operand)] & compiled.mask;
+                    stack[sp++] = var_values[static_cast< size_t >(instr.operand)] & mask;
                     break;
                 case Expr::Kind::kNot:
-                    stack[sp - 1] = ModNot(stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 1] = (~stack[sp - 1]) & mask;
                     break;
                 case Expr::Kind::kNeg:
-                    stack[sp - 1] = ModNeg(stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 1] = (0ULL - stack[sp - 1]) & mask;
                     break;
                 case Expr::Kind::kShr:
-                    stack[sp - 1] = ModShr(stack[sp - 1], instr.operand, compiled.bitwidth);
+                    stack[sp - 1] = instr.operand >= bw ? 0ULL : ((stack[sp - 1] & mask) >> instr.operand);
                     break;
                 case Expr::Kind::kAdd:
-                    stack[sp - 2] = ModAdd(stack[sp - 2], stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 2] = (stack[sp - 2] + stack[sp - 1]) & mask;
                     --sp;
                     break;
                 case Expr::Kind::kMul:
-                    stack[sp - 2] = ModMul(stack[sp - 2], stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 2] = (stack[sp - 2] * stack[sp - 1]) & mask;
                     --sp;
                     break;
                 case Expr::Kind::kAnd:
-                    stack[sp - 2] = (stack[sp - 2] & stack[sp - 1]) & compiled.mask;
+                    stack[sp - 2] = (stack[sp - 2] & stack[sp - 1]) & mask;
                     --sp;
                     break;
                 case Expr::Kind::kOr:
-                    stack[sp - 2] = (stack[sp - 2] | stack[sp - 1]) & compiled.mask;
+                    stack[sp - 2] = (stack[sp - 2] | stack[sp - 1]) & mask;
                     --sp;
                     break;
                 case Expr::Kind::kXor:
-                    stack[sp - 2] = (stack[sp - 2] ^ stack[sp - 1]) & compiled.mask;
+                    stack[sp - 2] = (stack[sp - 2] ^ stack[sp - 1]) & mask;
                     --sp;
                     break;
                 case Expr::Kind::kCmpEq:
-                    stack[sp - 2] =
-                        ModCmpEq(stack[sp - 2], stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 2] = ((stack[sp - 2] & mask) == (stack[sp - 1] & mask)) ? 1ULL : 0ULL;
                     --sp;
                     break;
                 case Expr::Kind::kCmpUlt:
-                    stack[sp - 2] =
-                        ModCmpUlt(stack[sp - 2], stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 2] = ((stack[sp - 2] & mask) < (stack[sp - 1] & mask)) ? 1ULL : 0ULL;
                     --sp;
                     break;
                 case Expr::Kind::kCmpSlt:
-                    stack[sp - 2] =
-                        ModCmpSlt(stack[sp - 2], stack[sp - 1], compiled.bitwidth);
+                    stack[sp - 2] = ModCmpSlt(stack[sp - 2], stack[sp - 1], bw);
                     --sp;
                     break;
             }
         }
 
         return stack[sp - 1];
+    }
+
+    void EvalCompiledExprBatch8(
+        const CompiledExpr &compiled, const uint64_t *var_lanes,
+        uint64_t out[8], std::vector< uint64_t > &stack8
+    ) {
+        const size_t needed = compiled.stack_size * 8;
+        if (stack8.size() < needed) { stack8.resize(needed); }
+
+        uint64_t *const st  = stack8.data();
+        const uint64_t mask = compiled.mask;
+        const uint32_t bw   = compiled.bitwidth;
+        size_t sp           = 0;
+        for (const auto &instr : compiled.program) {
+            switch (instr.kind) {
+                case Expr::Kind::kConstant: {
+                    uint64_t *dst    = st + (sp * 8);
+                    const uint64_t c = instr.operand;
+                    for (size_t k = 0; k < 8; ++k) { dst[k] = c; }
+                    ++sp;
+                    break;
+                }
+                case Expr::Kind::kVariable: {
+                    uint64_t *dst       = st + (sp * 8);
+                    const uint64_t *src = var_lanes + (static_cast< size_t >(instr.operand) * 8);
+                    for (size_t k = 0; k < 8; ++k) { dst[k] = src[k] & mask; }
+                    ++sp;
+                    break;
+                }
+                case Expr::Kind::kNot: {
+                    uint64_t *top = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { top[k] = (~top[k]) & mask; }
+                    break;
+                }
+                case Expr::Kind::kNeg: {
+                    uint64_t *top = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { top[k] = (0ULL - top[k]) & mask; }
+                    break;
+                }
+                case Expr::Kind::kShr: {
+                    uint64_t *top = st + ((sp - 1) * 8);
+                    if (instr.operand >= bw) {
+                        for (size_t k = 0; k < 8; ++k) { top[k] = 0ULL; }
+                    } else {
+                        const uint64_t sh = instr.operand;
+                        for (size_t k = 0; k < 8; ++k) { top[k] = (top[k] & mask) >> sh; }
+                    }
+                    break;
+                }
+                case Expr::Kind::kAdd: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { lhs[k] = (lhs[k] + rhs[k]) & mask; }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kMul: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { lhs[k] = (lhs[k] * rhs[k]) & mask; }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kAnd: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { lhs[k] = (lhs[k] & rhs[k]) & mask; }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kOr: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { lhs[k] = (lhs[k] | rhs[k]) & mask; }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kXor: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) { lhs[k] = (lhs[k] ^ rhs[k]) & mask; }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kCmpEq: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) {
+                        lhs[k] = ((lhs[k] & mask) == (rhs[k] & mask)) ? 1ULL : 0ULL;
+                    }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kCmpUlt: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) {
+                        lhs[k] = ((lhs[k] & mask) < (rhs[k] & mask)) ? 1ULL : 0ULL;
+                    }
+                    --sp;
+                    break;
+                }
+                case Expr::Kind::kCmpSlt: {
+                    uint64_t *lhs = st + ((sp - 2) * 8);
+                    uint64_t *rhs = st + ((sp - 1) * 8);
+                    for (size_t k = 0; k < 8; ++k) {
+                        lhs[k] = ModCmpSlt(lhs[k], rhs[k], bw);
+                    }
+                    --sp;
+                    break;
+                }
+            }
+        }
+        const uint64_t *res = st + ((sp - 1) * 8);
+        for (size_t k = 0; k < 8; ++k) { out[k] = res[k]; }
     }
 
 } // namespace cobra

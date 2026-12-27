@@ -30,22 +30,32 @@ namespace cobra {
         const uint32_t kMaxDegree = DegreeCap(bitwidth);
         const uint64_t kMask      = Bitmask(bitwidth);
 
-        // Precompute per-degree metadata (once per call).
+        // Precompute per-degree metadata once per bitwidth (thread-local cache).
         struct DegreeInfo
         {
             uint32_t twos;           // number of factors of 2 in k!
             uint64_t odd_inverse;    // odd_part(k!)^{-1} mod 2^precision
             uint32_t precision_bits; // bitwidth - twos
         };
-
-        std::vector< DegreeInfo > info(kMaxDegree);
-        for (uint32_t k = 1; k < kMaxDegree; ++k) {
-            const uint32_t kV    = TwosInFactorial(k);
-            const uint32_t kPrec = bitwidth - kV;
-            const uint64_t kOdd  = OddPartFactorial(k, kPrec);
-            const uint64_t kInv  = ModInverseOdd(kOdd, kPrec);
-            info[k]              = { .twos = kV, .odd_inverse = kInv, .precision_bits = kPrec };
+        struct DegreeInfoCache
+        {
+            std::vector< DegreeInfo > tables[65];
+            bool built[65]{};
+        };
+        static thread_local DegreeInfoCache degree_cache;
+        if (!degree_cache.built[bitwidth]) {
+            auto &tbl = degree_cache.tables[bitwidth];
+            tbl.resize(kMaxDegree);
+            for (uint32_t k = 1; k < kMaxDegree; ++k) {
+                const uint32_t kV    = TwosInFactorial(k);
+                const uint32_t kPrec = bitwidth - kV;
+                const uint64_t kOdd  = OddPartFactorial(k, kPrec);
+                const uint64_t kInv  = ModInverseOdd(kOdd, kPrec);
+                tbl[k]               = { .twos = kV, .odd_inverse = kInv, .precision_bits = kPrec };
+            }
+            degree_cache.built[bitwidth] = true;
         }
+        const auto &info = degree_cache.tables[bitwidth];
 
         SingletonPowerResult result; // NOLINT(misc-const-correctness)
         result.num_vars = num_vars;
@@ -54,12 +64,13 @@ namespace cobra {
 
         std::vector< uint64_t > point(num_vars, 0);
         std::vector< uint64_t > table(kMaxDegree);
+        EvaluatorWorkspace workspace;
 
         for (uint32_t var = 0; var < num_vars; ++var) {
             // Step 1: Evaluate univariate slice g_var(t) for t = 0..max_degree-1.
             for (uint32_t t = 0; t < kMaxDegree; ++t) {
                 point[var] = t;
-                table[t]   = eval(point) & kMask;
+                table[t]   = eval.EvaluateWithWorkspace(point, workspace) & kMask;
             }
             point[var] = 0; // restore for next variable
 

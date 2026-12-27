@@ -2,6 +2,7 @@
 #include "cobra/core/BitWidth.h"
 #include "cobra/core/Expr.h"
 #include "cobra/core/ExprTraversal.h"
+#include "cobra/core/ExprUtils.h"
 #include "cobra/core/Simplifier.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -121,8 +122,6 @@ namespace cobra {
 
         // Hash and height of the subtree at `v`, memoized so a shared operand
         // is folded once no matter how many parents reach it.
-        const std::vector< LeafBits > kNoLeafBits;
-
         std::pair< uint64_t, uint32_t > FingerprintNode(
             llvm::Value *v, const llvm::DenseMap< llvm::Value *, uint32_t > &leaf_index,
             const llvm::DenseSet< llvm::Value * > &tree_set,
@@ -219,7 +218,7 @@ namespace cobra {
             llvm::Instruction *root, const std::vector< llvm::Value * > &leaves,
             const llvm::DenseSet< llvm::Value * > &tree_set,
             const llvm::DenseMap< llvm::Value *, llvm::Value * > &phi_redirects,
-            const std::vector< LeafBits > &leaf_bits = kNoLeafBits
+            const std::vector< LeafBits > &leaf_bits = {}
         ) {
             llvm::DenseMap< llvm::Value *, uint32_t > leaf_index;
             for (uint32_t i = 0; i < leaves.size(); ++i) {
@@ -610,7 +609,10 @@ namespace cobra {
         // `CandidateNeedsFrozenLeaves` is where that is paid back.
         bool IsTransparentFreeze(const llvm::Value *v) {
             const auto *freeze = llvm::dyn_cast< llvm::FreezeInst >(v);
-            return freeze != nullptr && freeze->getType()->isIntegerTy();
+            // Only single-use freezes can be safely folded through: a multi-use freeze
+            // correlates every reader to one concrete choice when its operand is poison,
+            // and emitting a fresh freeze in a rewrite would split that correlation.
+            return freeze != nullptr && freeze->getType()->isIntegerTy() && freeze->hasOneUse();
         }
 
         bool IsMbaInstruction(const llvm::Instruction *inst) {
@@ -1461,12 +1463,17 @@ namespace cobra {
         // carries nothing.
         std::vector< LeafBits > LeafBitsOf(
             const std::vector< llvm::Value * > &leaves, uint32_t bw, const llvm::DataLayout &layout,
-            const llvm::Instruction *ctx = nullptr
+            const llvm::Instruction *ctx = nullptr, bool spans_freeze = false
         ) {
             std::vector< LeafBits > facts(leaves.size());
             for (size_t i = 0; i < leaves.size(); ++i) {
                 auto *leaf = leaves[i];
                 if (!leaf->getType()->isIntegerTy() || leaf->getType()->getIntegerBitWidth() > 64) {
+                    continue;
+                }
+                // Beneath a `freeze`, poison-derived KnownBits (`nsw`/`nuw`/`exact`/`disjoint`)
+                // do not constrain the frozen value when the leaf is poison.
+                if (spans_freeze && !llvm::isGuaranteedNotToBePoison(leaf, nullptr, ctx)) {
                     continue;
                 }
                 const llvm::KnownBits known = llvm::computeKnownBits(leaf, layout, 0, nullptr, ctx);
@@ -1485,7 +1492,7 @@ namespace cobra {
                 llvm::Instruction *root, const std::vector< llvm::Value * > &leaves,
                 uint32_t bitwidth,
                 const llvm::DenseMap< llvm::Value *, llvm::Value * > &phi_redirects,
-                const std::vector< LeafBits > &leaf_bits = kNoLeafBits
+                const std::vector< LeafBits > &leaf_bits = {}
             ) {
                 TreeEvalPlan plan;
                 plan.mask_      = Bitmask(bitwidth);
@@ -2820,7 +2827,7 @@ namespace cobra {
             llvm::Value *v, const std::vector< llvm::Value * > &leaves,
             const llvm::DenseSet< llvm::Value * > &tree_set, uint64_t mask,
             const llvm::DenseMap< llvm::Value *, llvm::Value * > &phi_redirects,
-            const std::vector< LeafBits > &leaf_bits = kNoLeafBits
+            const std::vector< LeafBits > &leaf_bits = {}
         ) {
             llvm::DenseSet< llvm::Value * > in_progress;
             size_t budget = kMaxExprNodes;
@@ -2879,6 +2886,23 @@ namespace cobra {
             --budget;
             if (!proven.insert({ a, b }).second) {
                 return true;
+            }
+            if (ia->getNumOperands() == 2 && ia->isCommutative()) {
+                auto try_order = [&](unsigned i0, unsigned i1) {
+                    auto saved_proven = proven;
+                    auto saved_identity = identity;
+                    unsigned saved_budget = budget;
+                    if (SameComputation(ia->getOperand(0), ib->getOperand(i0), proven, budget, identity, arm, arms)
+                        && SameComputation(ia->getOperand(1), ib->getOperand(i1), proven, budget, identity, arm, arms))
+                    {
+                        return true;
+                    }
+                    proven = std::move(saved_proven);
+                    identity = std::move(saved_identity);
+                    budget = saved_budget;
+                    return false;
+                };
+                return try_order(0, 1) || try_order(1, 0);
             }
             for (unsigned i = 0; i < ia->getNumOperands(); ++i) {
                 if (!SameComputation(
@@ -3314,7 +3338,7 @@ namespace cobra {
                 const uint32_t own = ptradd ? 0 : inst.getType()->getIntegerBitWidth();
                 const bool widened = narrow_roots_read_wide && slice == nullptr && !ptradd
                     && condition == nullptr && own > 1 && own < 64;
-                const uint32_t bw = slice != nullptr ? slice->width
+                uint32_t bw = slice != nullptr ? slice->width
                     : ptradd    ? gep->getOperand(1)->getType()->getIntegerBitWidth()
                     : condition ? condition->getOperand(0)->getType()->getIntegerBitWidth()
                     : widened   ? WidthReadUnder(&inst, own)
@@ -3322,7 +3346,18 @@ namespace cobra {
                 if (bw > 64 || bw == 0) {
                     continue;
                 }
-                const uint64_t own_bits = bw > own && widened ? Bitmask(own) : Bitmask(bw);
+                const auto compute_demanded_mask = [&](uint32_t width) -> uint64_t {
+                    const uint64_t own_bits = width > own && widened ? Bitmask(own) : Bitmask(width);
+                    return condition != nullptr ? uint64_t{ 1 }
+                        : (!ptradd && demanded)
+                        ? CandidateDemand(
+                              demanded(&inst), width,
+                              slice != nullptr ? slice->extension : SliceExtension::kNone,
+                              sum_group != nullptr
+                          ) & own_bits
+                        : own_bits;
+                };
+                uint64_t demanded_mask = compute_demanded_mask(bw);
                 // The tree the root reads at its own width, what a rewrite of the
                 // wide reading is measured against.
                 uint32_t own_width_tree_size = 0;
@@ -3331,23 +3366,11 @@ namespace cobra {
                     llvm::SmallVector< llvm::Instruction *, 16 > own_insts;
                     std::vector< llvm::Value * > own_leaves;
                     llvm::DenseMap< llvm::Value *, llvm::Value * > own_redirects;
-                    CollectTree(&inst, own, own_insts, own_leaves, own_redirects, /*try_phi_transparency=*/false);
+                    CollectTree(&inst, own, own_insts, own_leaves, own_redirects, /*try_phi_transparency=*/false,
+                                max_nodes, cut_arith_under_bitwise, max_tree_nodes, opaque, reads_as, narrow);
                     own_width_tree_size = static_cast< uint32_t >(std::max< size_t >(own_insts.size(), 1));
                     own_width_tree.assign(own_insts.begin(), own_insts.end());
                 }
-                // A `ptradd`'s readers are pointers: every bit of the index is
-                // live, so there is no narrower mask to read it under. A
-                // condition's readers read the answer, which is its lowest bit
-                // and nothing else - the bits above it are not the tree's to
-                // agree on, they are zero because a comparison yields 0 or 1.
-                const uint64_t demanded_mask = condition != nullptr ? uint64_t{ 1 }
-                    : (!ptradd && demanded)
-                    ? CandidateDemand(
-                          demanded(&inst), bw,
-                          slice != nullptr ? slice->extension : SliceExtension::kNone,
-                          sum_group != nullptr
-                      ) & own_bits
-                    : own_bits;
 
                 llvm::SmallVector< llvm::Instruction *, 16 > tree_insts;
                 std::vector< llvm::Value * > leaves;
@@ -3446,6 +3469,45 @@ namespace cobra {
                     DeclinedRoot(inst, "a polynomial multiplication", tree_insts.size(), leaves.size());
                     continue;
                 }
+                // If `WidthReadUnder` promoted a narrow root past its own width,
+                // but `max_nodes` / `max_tree_nodes` / `opaque` stopped the tree
+                // before reaching any value wider than `own`, drop back to `own`
+                // so reconstruction stays at native width (e.g. `ashr i32` instead
+                // of `zext + mul i64 0xFFFFFFFF + lshr 31 + trunc i32`).
+                if (widened && bw > own) {
+                    const auto is_wider = [&](const llvm::Value *v) {
+                        const auto *ity = llvm::dyn_cast< llvm::IntegerType >(v->getType());
+                        return ity != nullptr && ity->getBitWidth() > own;
+                    };
+                    bool has_wider = llvm::any_of(leaves, is_wider);
+                    if (!has_wider) {
+                        for (const llvm::Instruction *ti : tree_insts) {
+                            if (is_wider(ti)) {
+                                has_wider = true;
+                                break;
+                            }
+                            if (const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(ti);
+                                cmp != nullptr && is_wider(cmp->getOperand(0)))
+                            {
+                                has_wider = true;
+                                break;
+                            }
+                            if (const auto ov = OverflowOf(ti);
+                                ov && is_wider(ov->op->getArgOperand(0)))
+                            {
+                                has_wider = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_wider) {
+                        bw                  = own;
+                        own_width_tree_size = 0;
+                        own_width_tree.clear();
+                        demanded_mask = compute_demanded_mask(bw);
+                        collect();
+                    }
+                }
                 if (over_cap()) {
                     DeclinedRoot(inst, "more leaves than max_vars", tree_insts.size(), leaves.size());
                     // `COBRA_DETECT_LEAVES=1`: what those leaves are, and how many phis the
@@ -3478,6 +3540,11 @@ namespace cobra {
                     continue;
                 }
 
+                const bool spans_freeze =
+                    llvm::any_of(tree_insts, [](const llvm::Instruction *ti) {
+                        return IsTransparentFreeze(ti);
+                    });
+
                 // What is known of the leaves' bits is read into the tree as a
                 // mask on each such leaf, so it counts toward the size of the
                 // expression the tree stands for: `(v ^ C) + v` is two
@@ -3485,7 +3552,7 @@ namespace cobra {
                 // five-node expression `((v & C) ^ C) + (v & C)`, which is the
                 // one worth the solver's time.
                 const std::vector< LeafBits > leaf_bits =
-                    LeafBitsOf(leaves, bw, inst.getModule()->getDataLayout(), &inst);
+                    LeafBitsOf(leaves, bw, inst.getModule()->getDataLayout(), &inst, spans_freeze);
                 const size_t informative_leaves = static_cast< size_t >(
                     std::count_if(leaf_bits.begin(), leaf_bits.end(), [](const LeafBits &bits) {
                         return bits.Informative();
@@ -3543,9 +3610,14 @@ namespace cobra {
                 //
                 // Asked before the root claims its tree: a root this declines is
                 // not examined, so the roots inside it have to be.
-                if (cost_model == MbaCostModel::kDyingInstructions
-                    && dying.size() < min_ast_size)
-                {
+                // Under `kDyingInstructions`, `tree_insts.size() + informative_leaves >= min_ast_size`
+                // has already cleared the AST size bar above. Do NOT drop candidates with
+                // `dying.size() < min_ast_size` here: shared-DAG MBA collapses (`shared_tree_collapse`),
+                // zero-op constant/identity folds, `kPointerOffset`/`kCompared` shared roots, and
+                // short structural cuts (`BoundaryCut`/`SharedCut`/`ReaderMbaCandidates`) routinely
+                // have `dying.size() == 1` or `2` and must reach `CobraPass`'s commit-time net-cost
+                // gate instead of being silently dropped before synthesis.
+                if (cost_model == MbaCostModel::kDyingInstructions && dying.empty()) {
                     continue;
                 }
 
@@ -3657,10 +3729,7 @@ namespace cobra {
                     }
                 }
 
-                const bool spans_freeze =
-                    llvm::any_of(tree_insts, [](const llvm::Instruction *ti) {
-                        return IsTransparentFreeze(ti);
-                    });
+                // `spans_freeze` was already computed above before `LeafBitsOf`.
                 // What the whole expression costs, the yardstick of
                 // `MbaCostModel::kTreeInstructions`, without the `freeze`s the
                 // rest of the function keeps. The tree is read through such a
@@ -3822,6 +3891,9 @@ namespace cobra {
                         false, 0, demanded
                     );
                     if (candidates.size() > before) {
+                        for (size_t idx = before; idx < candidates.size(); ++idx) {
+                            candidates[idx].from_wide_root = true;
+                        }
                         break;
                     }
                 }
@@ -3935,13 +4007,17 @@ namespace cobra {
     std::vector< MBACandidate > DetectMbaCandidates(
         llvm::Function &f, uint32_t min_ast_size, uint32_t max_vars, uint64_t options_tag,
         MbaCostModel cost_model, uint32_t max_tree_nodes, const DemandedMaskFn &demanded,
-        bool read_conditions, uint32_t wide_cut_nodes
+        bool read_conditions, uint32_t wide_cut_nodes,
+        const llvm::SmallPtrSetImpl< const llvm::BasicBlock * > *active_blocks
     ) {
         // Post-order: process uses before defs across blocks. Within each block,
         // reverse iteration hits outermost roots first, so the largest MBA tree
         // claims inner nodes before they can be emitted as standalone candidates.
         std::vector< llvm::Instruction * > roots;
         for (auto *bb : post_order(&f)) {
+            if (active_blocks != nullptr && !active_blocks->contains(bb)) {
+                continue;
+            }
             for (auto &inst : llvm::reverse(*bb)) {
                 if (IsMbaRoot(&inst)
                     || (read_conditions && ConditionRootOf(&inst) != nullptr))
@@ -4025,11 +4101,43 @@ namespace cobra {
             return candidates;
         }
 
-        // One cut per rejection, smallest first. Handing back the whole ladder
-        // at once would keep solving cuts of a root that a smaller one has
-        // already rewritten; produced one at a time, the chain simply stops
-        // advancing as soon as a cut succeeds. The budget strictly increases and
-        // is capped, so the chain always ends.
+        // For ordinary full-root candidates (`!cand.from_wide_root`), replace the
+        // 10-rung BFS recut ladder (`nodes = 3..12`) with compact targeted rungs
+        // (`{3, 5, 8}`, or `{3, 4, 5, 8}` when the tree holds a comparison).
+        // Wide-root cuts (`cand.from_wide_root`) keep incremental stepping so narrow
+        // wrappers over wide hash chains are still discovered.
+        if (!cand.from_wide_root) {
+            if (cand.node_limit == 0 && cand.tree_size <= 4) {
+                return candidates;
+            }
+            static constexpr uint32_t kCmpRungs[] = { 3, 4, 5, 8 };
+            static constexpr uint32_t kStdRungs[] = { 3, 5, 8 };
+            const auto rungs = cand.holds_comparison ? llvm::ArrayRef< uint32_t >(kCmpRungs)
+                                                     : llvm::ArrayRef< uint32_t >(kStdRungs);
+            for (const uint32_t nodes : rungs) {
+                if (nodes <= cand.node_limit || nodes > max_recut_nodes) {
+                    continue;
+                }
+                if (cand.node_limit == 0 && nodes >= cand.tree_size) {
+                    continue;
+                }
+                BuildCandidates(
+                    { cand.root }, min_ast_size, max_vars, cost_model, options_tag, candidates,
+                    nodes, false, 0, demanded
+                );
+                if (candidates.empty()) {
+                    continue;
+                }
+                if (candidates.front().tree_size < nodes) {
+                    candidates.clear();
+                    return candidates;
+                }
+                return candidates;
+            }
+            return candidates;
+        }
+
+        // Wide-root incremental stepping: smallest cut first.
         for (uint32_t nodes = cand.node_limit + 1; nodes <= max_recut_nodes; ++nodes) {
             BuildCandidates(
                 { cand.root }, min_ast_size, max_vars, cost_model, options_tag, candidates,
@@ -4044,6 +4152,10 @@ namespace cobra {
             // us here. There is nothing left to cut.
             if (candidates.front().tree_size < nodes) {
                 candidates.clear();
+            } else {
+                for (auto &c : candidates) {
+                    c.from_wide_root = true;
+                }
             }
             return candidates;
         }
@@ -4391,6 +4503,15 @@ namespace cobra {
             /*cut_arith_under_bitwise=*/false, max_tree_nodes, demanded, nullptr, nullptr, nullptr,
             /*boolean_cut=*/true, NarrowReading::kUnsigned
         );
+        // Drop the boolean cut when it pulled in zero new narrow comparisons and
+        // produced the exact same tree/expression as the full root that just ran.
+        if (!candidates.empty() && cand.expr != nullptr && candidates.front().expr != nullptr
+            && candidates.front().tree_size == cand.tree_size
+            && candidates.front().var_names.size() == cand.var_names.size()
+            && ExprStructurallyEqual(*candidates.front().expr, *cand.expr))
+        {
+            candidates.clear();
+        }
         return candidates;
     }
 

@@ -161,4 +161,40 @@ namespace cobra {
         ExpectSameFunction(*tree, *answer, 2, 64, UINT64_MAX);
     }
 
+    // Regression test for S5: periodic low-bit fallback must not hijack pure affine
+    // functions (including explicit-masked leaves whose slope has MSB != bit(W-2)).
+    TEST(AffineReading, DoesNotHijackPureAffineWithHighBitSlope) {
+        // Case Study 1 (32-bit): `((0x55555555*x + 0x95555555) ^ 1) + ((0x55555556*x + 0xD5555555) | 3)`
+        // equals pure `0xAAAAAAAB * x + 0x6AAAAAAB` (3 ops, zero `x & 1` term).
+        auto a = Expr::BitwiseXor(
+            Expr::Add(Expr::Mul(Expr::Variable(0), Expr::Constant(0x55555555ULL)), Expr::Constant(0x95555555ULL)),
+            Expr::Constant(1)
+        );
+        auto b = Expr::BitwiseOr(
+            Expr::Add(Expr::Mul(Expr::Variable(0), Expr::Constant(0x55555556ULL)), Expr::Constant(0xD5555555ULL)),
+            Expr::Constant(3)
+        );
+        auto tree   = Expr::Add(std::move(a), std::move(b));
+        auto answer = ReadAsAffineOfLeaves(*tree, Leaves(1), 32, 0xFFFFFFFFULL);
+        ASSERT_NE(answer, nullptr);
+        EXPECT_LE(Nodes(*answer), 5u);
+        ExpectSameFunction(*tree, *answer, 1, 32, 0xFFFFFFFFULL);
+
+        // Explicit masked 32-bit affine inside 64-bit: `0xAAAAAAAB * (x & 0xFFFFFFFF) + 0x6AAAAAAB`.
+        auto x32  = []() { return Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(0xFFFFFFFFULL)); };
+        auto m_a  = Expr::BitwiseXor(
+            Expr::Add(Expr::Mul(x32(), Expr::Constant(0x55555555ULL)), Expr::Constant(0x95555555ULL)),
+            Expr::Constant(1)
+        );
+        auto m_b  = Expr::BitwiseOr(
+            Expr::Add(Expr::Mul(x32(), Expr::Constant(0x55555556ULL)), Expr::Constant(0xD5555555ULL)),
+            Expr::Constant(3)
+        );
+        auto m_tree = Expr::BitwiseAnd(Expr::Add(std::move(m_a), std::move(m_b)), Expr::Constant(0xFFFFFFFFULL));
+        auto m_ans  = ReadAsAffineOfLeaves(*m_tree, Leaves(1), 64, 0xFFFFFFFFULL);
+        ASSERT_NE(m_ans, nullptr);
+        EXPECT_LE(Nodes(*m_ans), 7u);
+        ExpectSameFunction(*m_tree, *m_ans, 1, 64, 0xFFFFFFFFULL);
+    }
+
 } // namespace cobra

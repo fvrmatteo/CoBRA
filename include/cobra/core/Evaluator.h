@@ -4,6 +4,7 @@
 #include "cobra/core/Profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <concepts>
 #include <cstdint>
@@ -76,7 +77,10 @@ namespace cobra {
         // can size their input buffer correctly without HasCompiledExpr()
         // guards.
         explicit Evaluator(Function fn, uint32_t arity, EvaluatorTraceKind trace_kind)
-            : fn_(std::move(fn)), input_arity_(arity), trace_kind_(trace_kind) {}
+            : fn_(std::move(fn)),
+              input_arity_(arity),
+              trace_kind_(trace_kind),
+              identity_id_(NextIdentityId()) {}
 
         // Legacy zero-arity ctor. Sets input_arity_ = 0, signalling
         // "unknown arity — trust the caller's num_vars". Consumers that
@@ -84,7 +88,7 @@ namespace cobra {
         explicit Evaluator(
             Function fn, EvaluatorTraceKind trace_kind = EvaluatorTraceKind::kNone
         )
-            : fn_(std::move(fn)), trace_kind_(trace_kind) {}
+            : fn_(std::move(fn)), trace_kind_(trace_kind), identity_id_(NextIdentityId()) {}
 
         template< typename F >
             requires (
@@ -111,6 +115,7 @@ namespace cobra {
             eval.compiled_    = std::move(compiled);
             eval.input_arity_ = eval.compiled_ ? eval.compiled_->arity : 0;
             eval.trace_kind_  = trace_kind;
+            eval.identity_id_ = NextIdentityId();
             return eval;
         }
 
@@ -120,6 +125,7 @@ namespace cobra {
             input_map_.clear();
             input_arity_ = 0;
             trace_kind_  = EvaluatorTraceKind::kNone;
+            identity_id_ = NextIdentityId();
             return *this;
         }
 
@@ -162,6 +168,7 @@ namespace cobra {
                 eval.input_map_   = std::move(composed);
                 eval.input_arity_ = static_cast< uint32_t >(idx_map.size());
                 eval.trace_kind_  = trace_kind;
+                eval.identity_id_ = NextIdentityId();
                 return eval;
             }
 
@@ -212,7 +219,13 @@ namespace cobra {
 
         uint32_t InputArity() const { return input_arity_; }
 
+        uint64_t IdentityId() const { return identity_id_; }
+
       private:
+        static uint64_t NextIdentityId() {
+            static std::atomic< uint64_t > next{ 1 };
+            return next.fetch_add(1, std::memory_order_relaxed);
+        }
         template< typename Fn >
         uint64_t InvokeTraced(Fn &&invoke) const {
             switch (trace_kind_) {
@@ -286,6 +299,7 @@ namespace cobra {
         std::vector< uint32_t > input_map_{};
         uint32_t input_arity_          = 0;
         EvaluatorTraceKind trace_kind_ = EvaluatorTraceKind::kNone;
+        uint64_t identity_id_          = 0;
     };
 
 } // namespace cobra
