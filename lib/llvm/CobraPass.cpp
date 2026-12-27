@@ -144,10 +144,13 @@ namespace cobra {
             // that turns it down hands the tree to the other readings
             // (`VerifyCandidateOrOrdinary`).
             bool affine_reading = false;
-            // Observed minimum IR operator count (emitted + reused - leaf casts)
-            // for standard full-width reconstructions of `expr`. Used under
-            // `kTreeInstructions` to skip doomed over-budget IR rebuilds.
+            // Observed minimum IR operator counts for standard full-width
+            // reconstructions of `expr`:
+            // - `observed_min_ops`: `emitted + reused - leaf_casts` (total tree ops)
+            // - `observed_min_added_ops`: `emitted - leaf_casts` (added ops lower bound)
+            // Used to skip doomed over-budget IR rebuilds under ALL cost models.
             mutable AtomicMinFloor observed_min_ops{};
+            mutable AtomicMinFloor observed_min_added_ops{};
         };
 
         // Which bits of a value its readers look at, as LLVM's demanded-bits
@@ -7807,13 +7810,19 @@ namespace cobra {
             const bool is_addr_or_cmp = addresses || compares_consumer;
             const bool for_readers_pre = !cand.reader_uses.empty();
 
-            // Pre-rebuild over-budget check: under `kTreeInstructions`, every op is
-            // either emitted or reused (and counted in `charged`), so a cached outcome
-            // whose observed minimum IR op floor already meets/exceeds `budget` cannot
-            // fit and skips `ReconstructIr` completely.
+            // Pre-rebuild over-budget check under ALL cost models (`kTreeInstructions`
+            // and `kDyingInstructions`): reject cached outcomes whose observed minimum
+            // IR operator floor already cannot fit the budget before invoking
+            // `ReconstructIr`.
+            const uint32_t floor_ops =
+                outcome->observed_min_ops.value.load(std::memory_order_relaxed);
+            const uint32_t floor_added =
+                outcome->observed_min_added_ops.value.load(std::memory_order_relaxed);
+            const size_t extra_ops =
+                cand.sum_residual.size() + rebuilt_gep
+                + (cand.slice_extension != SliceExtension::kNone ? 1 : 0);
+
             if (by_tree) {
-                const uint32_t floor_ops =
-                    outcome->observed_min_ops.value.load(std::memory_order_relaxed);
                 if (floor_ops != UINT32_MAX
                     && static_cast< size_t >(floor_ops) + cand.sum_residual.size() + rebuilt_gep >= budget)
                 {
@@ -7858,21 +7867,30 @@ namespace cobra {
                 }
             }
             if (!by_tree) {
-                const uint32_t floor_ops =
-                    outcome->observed_min_ops.value.load(std::memory_order_relaxed);
-                const size_t guaranteed_emitted =
-                    cand.sum_residual.size() + rebuilt_gep
-                    + (cand.slice_extension != SliceExtension::kNone ? 1 : 0);
+                // Under strict monotonicity (`added_insns <= removed_insns`),
+                // `for_readers_pre` (`live_dying.empty()`) can only succeed via
+                // `zero_add_fold` (`added_insns == 0`).
+                const bool reader_over =
+                    for_readers_pre
+                    && (extra_ops > 0
+                        || (floor_added != UINT32_MAX && floor_added > 0));
                 const bool guaranteed_over =
-                    !is_addr_or_cmp && guaranteed_emitted > 0 && guaranteed_emitted >= live_dying.size()
-                    && guaranteed_emitted >= tree_budget;
-                // When replacing only `reader_uses` (`live_dying.empty()`), `strict_shrink` is
-                // impossible and `zero_add_fold` requires a zero-op atom; if `observed_min_ops`
-                // already meets/exceeds `tree_budget`, `shared_tree_collapse` is impossible too.
-                const bool reader_floor_over =
-                    for_readers_pre && floor_ops != UINT32_MAX && floor_ops > 0
-                    && static_cast< size_t >(floor_ops) + cand.sum_residual.size() + rebuilt_gep >= tree_budget;
-                if (guaranteed_over || reader_floor_over) {
+                    !for_readers_pre && extra_ops > 0
+                    && (extra_ops > live_dying.size()
+                        || (extra_ops == live_dying.size()
+                            && (extra_ops > 2 || extra_ops + 2 > tree_budget)));
+                bool floor_over = false;
+                if (!for_readers_pre && floor_ops != UINT32_MAX && floor_added != UINT32_MAX) {
+                    const size_t min_tree  = static_cast< size_t >(floor_ops) + extra_ops;
+                    const size_t min_added = static_cast< size_t >(floor_added) + extra_ops;
+                    const bool can_zero_add = min_added == 0;
+                    const bool can_strict_shrink = min_added < live_dying.size();
+                    const bool can_neutral_collapse =
+                        min_added <= live_dying.size() && min_added <= 2
+                        && min_tree + 2 <= tree_budget;
+                    floor_over = !can_zero_add && !can_strict_shrink && !can_neutral_collapse;
+                }
+                if (reader_over || guaranteed_over || floor_over) {
                     ++NumSkippedCost;
                     ++stats.rejected_budget;
                     if (served_from_cache) {
@@ -8243,6 +8261,16 @@ namespace cobra {
                                prev, base_ops, std::memory_order_relaxed
                            ))
                     {}
+                    const uint32_t emitted_ops = static_cast< uint32_t >(emitted.size());
+                    const uint32_t base_added =
+                        emitted_ops > leaf_casts_needed ? (emitted_ops - leaf_casts_needed) : 0U;
+                    uint32_t prev_added =
+                        outcome->observed_min_added_ops.value.load(std::memory_order_relaxed);
+                    while (base_added < prev_added
+                           && !outcome->observed_min_added_ops.value.compare_exchange_weak(
+                               prev_added, base_added, std::memory_order_relaxed
+                           ))
+                    {}
                 }
 
                 charged = 0;
@@ -8351,12 +8379,6 @@ namespace cobra {
                             ++removed_muls;
                         }
                     }
-                    size_t tree_muls = 0;
-                    for (const auto *inst : cand.tree) {
-                        if (is_non_pow2_mul(inst)) {
-                            ++tree_muls;
-                        }
-                    }
                     const bool mul_ok = new_muls <= removed_muls
                         || (all_new_muls_const && removed_insns >= added_insns + 3);
                     const bool strict_shrink = added_insns < removed_insns && mul_ok;
@@ -8396,22 +8418,19 @@ namespace cobra {
                         recoverable_budget = tree_budget;
                     }
                     const size_t tree_cost = emitted.size() + reuse.reused.size() + rebuilt_gep;
-                    const bool addr_or_cmp_collapse = is_addr_or_cmp
-                        && tree_cost + 2 <= tree_budget && new_muls <= tree_muls
-                        && ((added_insns == 1 && new_muls == 0 && tree_budget >= 3)
-                            || (added_insns <= 2 && new_muls == 0 && tree_budget >= 5)
-                            || (added_insns <= removed_insns && new_muls <= removed_muls
-                                && tree_cost + 3 <= tree_budget));
-                    const bool shared_tree_collapse = addr_or_cmp_collapse
-                        || (tree_cost + 2 <= recoverable_budget
-                            && recoverable_budget > live_dying.size()
-                            && new_muls <= tree_muls
-                            && ((added_insns == 1 && new_muls == 0 && recoverable_budget >= 4)
-                                || (added_insns <= 2 && new_muls == 0 && recoverable_budget >= 6)
-                                || (added_insns <= 2 && all_new_muls_const && recoverable_budget >= 7)
-                                || (added_insns <= 3 && added_insns * 2 <= recoverable_budget
-                                    && recoverable_budget >= 8 && new_muls <= removed_muls)));
-                    fits_budget = strict_shrink || zero_add_fold || shared_tree_collapse;
+                    // Strict monotonicity under `kDyingInstructions`: never accept net
+                    // instruction growth (`added_insns > removed_insns`), eliminating
+                    // CoBRA <-> EFLAGS <-> InstCombine oscillation while still breaking
+                    // shared-DAG deadlocks via strictly tree-shrinking neutral collapses
+                    // (`added_insns <= removed_insns` and `tree_cost + 2 <= tree_budget`).
+                    const bool neutral_tree_collapse =
+                        added_insns <= removed_insns && new_muls <= removed_muls
+                        && tree_cost + 2 <= tree_budget
+                        && ((is_addr_or_cmp && added_insns <= 2 && new_muls == 0 && tree_budget >= 3)
+                            || (recoverable_budget > live_dying.size()
+                                && tree_cost + 2 <= recoverable_budget
+                                && added_insns <= 2 && new_muls == 0 && recoverable_budget >= 4));
+                    fits_budget = strict_shrink || zero_add_fold || neutral_tree_collapse;
                 }
                 const bool emitted_select = llvm::any_of(emitted, [](const llvm::Instruction *inst) {
                     return llvm::isa< llvm::SelectInst >(inst);
