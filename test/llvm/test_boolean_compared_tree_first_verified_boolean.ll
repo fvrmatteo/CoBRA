@@ -12,7 +12,7 @@
 ;
 ; CHECK-LABEL: @compared_tree_first(
 ; CHECK-NOT: @llvm.fshl.i64(i64
-; CHECK: icmp eq i64 %{{.*}}, 0
+; CHECK: icmp ne i64 %t28, 24041939960651397
 ; CHECK: ret i1
 define i1 @compared_tree_first(i64 %t0, i8 %t1, i64 %t2, i64 %t3) {
   %t4 = freeze i8 %t1

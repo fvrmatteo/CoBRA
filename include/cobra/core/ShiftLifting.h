@@ -64,4 +64,23 @@ namespace cobra {
         const Expr &expr, uint32_t shift, uint32_t bitwidth, uint32_t exact_width = 0
     );
 
+    // Rewrites exact algebraic shift-over-arithmetic identities under a demanded
+    // bitmask:
+    //  1. Overflow-carry half-adder / half-subtractor (`RCR 1`) cancellation:
+    //     `lshr(a + b, 1) {+,|,^} select(a + b <u a, 2^(W-1), 0) == (a & b) + lshr(a ^ b, 1)`
+    //     `lshr(a - b, 1) {+,|,^} select(a <u b, 2^(W-1), 0) == lshr(a ^ b, 1) - (~a & b)`
+    //  2. Demanded-mask half-adder / half-subtractor expansion when bit `W-1` is
+    //     undemanded at the shift site (under root demand, `& M`, or `<< s`).
+    //  3. Carry-rounding merge: `(((x << s) & (M << s)) + (c << s)) >> (s + k) + (x >> k)`
+    //     -> `(x + c) >> k` (and two-variable `((x & M) + (y & M)) >> k + (x >> k) + (y >> k)`
+    //     -> `(x + y) >> k`) whenever the top `k` bits are undemanded at the sum site.
+    // Returns nullptr if no rewrite applies. When `strictly_reduced` is non-null,
+    // sets it to true iff a strict reduction rule (carry-rounding shift merge)
+    // fired, as opposed to an intermediate half-adder expansion that requires
+    // downstream algebraic cancellation.
+    std::unique_ptr< Expr > RewriteShiftIdentities(
+        const Expr &expr, uint64_t demanded_mask, uint32_t bitwidth,
+        bool *strictly_reduced = nullptr
+    );
+
 } // namespace cobra

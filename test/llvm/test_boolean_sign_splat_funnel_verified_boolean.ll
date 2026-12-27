@@ -17,7 +17,8 @@
 ;
 ; CHECK-LABEL: @sign_splat(
 ; CHECK-NOT: @llvm.fshl
-; CHECK: {{(lshr i64 %o, 63|add i64 1, %s)}}
+; CHECK: icmp eq i64 %y, 0
+; CHECK: zext i1
 ; CHECK: store i64
 ; CHECK: icmp ne i64 %y, 0
 define i1 @sign_splat(i64 noundef %y, ptr %p) {

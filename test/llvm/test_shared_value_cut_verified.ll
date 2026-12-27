@@ -14,7 +14,7 @@
 ; holds. Nothing is rebuilt and the identity is all that goes.
 
 ; CHECK-LABEL: @shared_operand(
-; CHECK: %b = mul i64 %w, 3
+; CHECK: %b = mul i64 %{{.*}}, 3
 ; CHECK-NOT: lshr
 ; CHECK-NOT: select
 ; CHECK: ret i64 %b

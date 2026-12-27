@@ -13,8 +13,8 @@
 ;
 ; CHECK-LABEL: @hash_compare(
 ; CHECK-NOT: @llvm.fshl
-; CHECK: [[M:%.*]] = mul i64 %h, 1099511628211
-; CHECK-NEXT: icmp ne i64 [[M]], -4937148438292785925
+; CHECK-NOT: mul i64
+; CHECK: icmp ne i64 %h, -4974075585907709031
 define i1 @hash_compare(i64 noundef %h) {
   %m = mul i64 %h, 1099511628211
   %a = add i64 %m, 4937148438292785925

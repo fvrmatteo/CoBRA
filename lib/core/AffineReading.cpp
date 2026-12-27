@@ -734,6 +734,142 @@ namespace cobra {
                 return periodic;
             }
         }
+        // Output-fixed-bit masked affine fallback: when some bits of `expr` are
+        // fixed to 0 or 1 across all probed inputs (e.g. `((x + 7) & 0x7FFFFFF0)`),
+        // solve affine strictly over the varying bits and re-apply the output mask.
+        {
+            const uint64_t eff_demand = demanded & full;
+            uint64_t or_all           = 0;
+            uint64_t and_all          = eff_demand;
+            uint64_t state            = 0xA5A5A5A59E3779B9ULL ^ (uint64_t{ bitwidth } << 8);
+            const auto next           = [&] {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                return state;
+            };
+            std::vector< std::vector< uint64_t > > sample_inputs;
+            std::vector< uint64_t > sample_outputs;
+            sample_inputs.reserve(32);
+            sample_outputs.reserve(32);
+            static const uint64_t kEdges[] = {
+                0, 1, 2, 3, 7, 8, ~uint64_t{ 0 }, ~uint64_t{ 0 } - 1
+            };
+            for (unsigned r = 0; r < 32; ++r) {
+                std::vector< uint64_t > pt(leaves.size());
+                for (size_t i = 0; i < leaves.size(); ++i) {
+                    pt[i] = (r < 8 ? kEdges[r] : next()) & full;
+                }
+                const uint64_t out = EvalExpr(expr, pt, bitwidth) & eff_demand;
+                or_all |= out;
+                and_all &= out;
+                sample_inputs.push_back(std::move(pt));
+                sample_outputs.push_back(out);
+            }
+            const uint64_t varying = (or_all ^ and_all) & eff_demand;
+            if (varying != 0 && varying != eff_demand) {
+                auto try_masked_output =
+                    [&](const std::vector< std::unique_ptr< Expr > > &cur_leaves)
+                    -> std::unique_ptr< Expr > {
+                    auto inner = ReadAsAffineOfLeavesImpl(expr, cur_leaves, bitwidth, varying);
+                    if (inner == nullptr) {
+                        return nullptr;
+                    }
+                    auto wrapped = Expr::BitwiseAnd(std::move(inner), Expr::Constant(varying));
+                    if (and_all != 0) {
+                        wrapped = Expr::BitwiseOr(std::move(wrapped), Expr::Constant(and_all));
+                    }
+                    for (size_t s = 0; s < sample_inputs.size(); ++s) {
+                        if ((EvalExpr(*wrapped, sample_inputs[s], bitwidth) & eff_demand)
+                            != sample_outputs[s])
+                        {
+                            return nullptr;
+                        }
+                    }
+                    return wrapped;
+                };
+                if (auto res = try_masked_output(leaves)) {
+                    return res;
+                }
+                if (tightened) {
+                    if (auto res = try_masked_output(masked_leaves)) {
+                        return res;
+                    }
+                }
+                if (sens_tightened) {
+                    if (auto res = try_masked_output(sens_leaves)) {
+                        return res;
+                    }
+                }
+                // Masked-add with trailing zeros (`((±leaf + b) & varying) | and_all`):
+                // when `varying` has trailing zeros (`tz > 0`), `ReadAsAffineOfLeavesImpl`
+                // cannot see the carry threshold `b mod 2^tz` by probing `x = 0` and `x = 1`.
+                // Binary-search the single carry jump on `[0, 2^tz)` in O(tz) probes.
+                if (leaves.size() == 1 && leaves[0] != nullptr) {
+                    const uint32_t tz = static_cast< uint32_t >(std::countr_zero(varying));
+                    if (tz > 0 && tz < bitwidth) {
+                        const uint64_t l0   = EvalExpr(*leaves[0], { 0ULL }, bitwidth) & full;
+                        const uint64_t l1   = EvalExpr(*leaves[0], { full }, bitwidth) & full;
+                        const uint64_t free = (l0 ^ l1) & full;
+                        const uint64_t step = uint64_t{ 1 } << tz;
+                        const uint64_t low_mask = step - 1;
+                        if ((free & (low_mask | step)) == (low_mask | step) && l0 == 0) {
+                            const auto eval_var = [&](uint64_t x) {
+                                return (EvalExpr(expr, { x }, bitwidth) & eff_demand) ^ and_all;
+                            };
+                            const uint64_t f0    = eval_var(0);
+                            const uint64_t fstep = eval_var(step);
+                            const uint64_t diff  = (fstep - f0) & varying;
+                            const bool is_pos    = (diff == (step & varying));
+                            const bool is_neg    = (diff == ((0ULL - step) & varying));
+                            if (is_pos || is_neg) {
+                                uint64_t lo = 1;
+                                uint64_t hi = step;
+                                while (lo < hi) {
+                                    const uint64_t mid = lo + ((hi - lo) >> 1);
+                                    if (eval_var(mid) == f0) {
+                                        lo = mid + 1;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                                const uint64_t jump = lo;
+                                const uint64_t b_low = is_pos
+                                    ? ((step - jump) & low_mask)
+                                    : ((jump - 1) & low_mask);
+                                const uint64_t b = (f0 | b_low) & full;
+                                const bool unmasked = (free & full) == full;
+                                auto base = unmasked ? Expr::Variable(0) : CloneExpr(*leaves[0]);
+                                if (is_neg) {
+                                    base = Expr::Negate(std::move(base));
+                                }
+                                if (b != 0) {
+                                    base = Expr::Add(std::move(base), Expr::Constant(b));
+                                }
+                                auto wrapped =
+                                    Expr::BitwiseAnd(std::move(base), Expr::Constant(varying));
+                                if (and_all != 0) {
+                                    wrapped =
+                                        Expr::BitwiseOr(std::move(wrapped), Expr::Constant(and_all));
+                                }
+                                bool ok = true;
+                                for (size_t s = 0; s < sample_inputs.size(); ++s) {
+                                    if ((EvalExpr(*wrapped, sample_inputs[s], bitwidth) & eff_demand)
+                                        != sample_outputs[s])
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if (ok) {
+                                    return wrapped;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return nullptr;
     }
 

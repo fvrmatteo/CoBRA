@@ -1657,9 +1657,9 @@ namespace cobra {
 
             // A condition: a comparison, or the top bit of what a logical shift
             // reads - the sign bit of a value of `amount + 1` bits, which is how
-            // `lshr x, w - 1`, `ashr x, w - 1` and the low bit of `fshl(a, b, 1)`
-            // all read. Either is 0 or 1 on every input. One over constants alone
-            // is the constant it folds to, and is left to the search.
+            // A condition: a comparison, the top bit of a logical shift (`x >> (w - 1)`),
+            // or a single extracted bit from a shift (`(x >> k) & 1`). Each is 0 or 1 on
+            // every input. One over constants alone is left to constant folding.
             bool IsCondition(const Expr &expr, uint32_t bw) {
                 if (!HasVariable(expr)) {
                     return false;
@@ -1667,8 +1667,158 @@ namespace cobra {
                 if (IsComparison(expr.kind)) {
                     return true;
                 }
-                return expr.kind == Expr::Kind::kShr && expr.constant_val >= 1
-                    && SignificantBits(*expr.children[0], bw) == expr.constant_val + 1;
+                if (expr.kind == Expr::Kind::kShr && expr.constant_val >= 1
+                    && SignificantBits(*expr.children[0], bw) == expr.constant_val + 1)
+                {
+                    return true;
+                }
+                if (expr.kind == Expr::Kind::kAnd) {
+                    const uint64_t mask = Bitmask(bw);
+                    for (size_t side = 0; side < 2; ++side) {
+                        const Expr &c = *expr.children[side];
+                        const Expr &v = *expr.children[1 - side];
+                        if (c.kind == Expr::Kind::kConstant && (c.constant_val & mask) == 1ULL
+                            && v.kind == Expr::Kind::kShr && v.constant_val >= 1 && HasVariable(v))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            // Expose bit-exact 0/1 shift conditions hidden under constant bitmasks before
+            // condition collection:
+            //  1. `(lshr x, k) | ~1` depends only on bit 0 of `lshr x, k` ->
+            //     `((lshr x, k) & 1) | ~1`.
+            //  2. `(((lshr x, s) ^ 2^tz) - 2^tz) & M` (the lowering of `(ashr x, s) & M`)
+            //     when `(M & (2^tz - 1)) == 0` and `SignificantBits(x) <= s + tz + 1`
+            //     annihilates all low `tz` shifted bits -> `(-(lshr x, s + tz)) & M`.
+            // Both identities hold for every input word; Z3 still verifies the final
+            // rewrite against the original un-normalized candidate expression.
+            std::unique_ptr< Expr > NormalizeBooleanConditions(const Expr &expr, uint32_t bw) {
+                const uint64_t mask = Bitmask(bw);
+                auto copy           = std::make_unique< Expr >();
+                copy->kind          = expr.kind;
+                copy->constant_val  = expr.constant_val;
+                copy->var_index     = expr.var_index;
+                copy->children.reserve(expr.children.size());
+                for (const auto &child : expr.children) {
+                    copy->children.push_back(NormalizeBooleanConditions(*child, bw));
+                }
+
+                // Identity 1: `kOr(kShr(x, k), ~1)` -> `kOr(kAnd(kShr(x, k), 1), ~1)`.
+                if (copy->kind == Expr::Kind::kOr && copy->children.size() == 2) {
+                    const uint64_t all_but_lsb = (~uint64_t{ 1 }) & mask;
+                    for (size_t side = 0; side < 2; ++side) {
+                        const Expr &c = *copy->children[side];
+                        const Expr &v = *copy->children[1 - side];
+                        if (c.kind == Expr::Kind::kConstant && (c.constant_val & mask) == all_but_lsb
+                            && v.kind == Expr::Kind::kShr && v.constant_val >= 1 && HasVariable(v)
+                            && SignificantBits(v, bw) > 1)
+                        {
+                            copy->children[1 - side] =
+                                Expr::BitwiseAnd(std::move(copy->children[1 - side]), Expr::Constant(1));
+                            return copy;
+                        }
+                    }
+                }
+
+                // Identity 2: masked `ashr(x, s)` whose mask clears all `tz` low shifted bits.
+                if (copy->kind == Expr::Kind::kAnd && copy->children.size() == 2) {
+                    const Expr *const_node = nullptr;
+                    const Expr *val_node   = nullptr;
+                    for (size_t side = 0; side < 2; ++side) {
+                        if (copy->children[side]->kind == Expr::Kind::kConstant) {
+                            const_node = copy->children[side].get();
+                            val_node   = copy->children[1 - side].get();
+                            break;
+                        }
+                    }
+                    if (const_node != nullptr && val_node != nullptr) {
+                        uint64_t eff_mask = const_node->constant_val & mask;
+                        // Peel an inner width mask `And(inner, width_mask)` emitted by narrow ops.
+                        const Expr *inner = val_node;
+                        if (inner->kind == Expr::Kind::kAnd && inner->children.size() == 2) {
+                            if (inner->children[0]->kind == Expr::Kind::kConstant) {
+                                eff_mask &= (inner->children[0]->constant_val & mask);
+                                inner = inner->children[1].get();
+                            } else if (inner->children[1]->kind == Expr::Kind::kConstant) {
+                                eff_mask &= (inner->children[1]->constant_val & mask);
+                                inner = inner->children[0].get();
+                            }
+                        }
+                        if (inner->kind == Expr::Kind::kAdd && inner->children.size() == 2) {
+                            const Expr *add_c = nullptr;
+                            const Expr *xor_n = nullptr;
+                            for (size_t s = 0; s < 2; ++s) {
+                                if (inner->children[s]->kind == Expr::Kind::kConstant
+                                    && inner->children[1 - s]->kind == Expr::Kind::kXor)
+                                {
+                                    add_c = inner->children[s].get();
+                                    xor_n = inner->children[1 - s].get();
+                                    break;
+                                }
+                            }
+                            if (add_c != nullptr && xor_n != nullptr && xor_n->children.size() == 2) {
+                                const Expr *xor_c = nullptr;
+                                const Expr *shr_n = nullptr;
+                                for (size_t s = 0; s < 2; ++s) {
+                                    if (xor_n->children[s]->kind == Expr::Kind::kConstant
+                                        && xor_n->children[1 - s]->kind == Expr::Kind::kShr)
+                                    {
+                                        xor_c = xor_n->children[s].get();
+                                        shr_n = xor_n->children[1 - s].get();
+                                        break;
+                                    }
+                                }
+                                if (xor_c != nullptr && shr_n != nullptr && HasVariable(*shr_n)) {
+                                    const uint64_t sign = xor_c->constant_val & mask;
+                                    const uint64_t neg_sign = (~sign + 1) & mask;
+                                    if (sign >= 2 && (sign & (sign - 1)) == 0
+                                        && (add_c->constant_val & mask) == neg_sign
+                                        && (eff_mask & (sign - 1)) == 0)
+                                    {
+                                        const uint32_t tz = static_cast< uint32_t >(std::countr_zero(sign));
+                                        const uint64_t top_shift = shr_n->constant_val + tz;
+                                        if (top_shift < bw
+                                            && SignificantBits(*shr_n->children[0], bw) <= top_shift + 1)
+                                        {
+                                            auto sign_bit = Expr::LogicalShr(
+                                                CloneExpr(*shr_n->children[0]), top_shift
+                                            );
+                                            return Expr::BitwiseAnd(
+                                                Expr::Negate(std::move(sign_bit)),
+                                                Expr::Constant(eff_mask)
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return copy;
+            }
+
+            void CollectComparisonConstants(const Expr &expr, uint32_t bw, std::vector< uint64_t > &out) {
+                if (IsComparison(expr.kind) && expr.children.size() == 2) {
+                    const uint64_t mask = Bitmask(bw);
+                    for (const auto &ch : expr.children) {
+                        if (ch->kind == Expr::Kind::kConstant) {
+                            const uint64_t c = ch->constant_val & mask;
+                            for (const uint64_t v : { c, (c - 1) & mask, (c + 1) & mask }) {
+                                if (out.size() < 24 && !llvm::is_contained(out, v)) {
+                                    out.push_back(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (const auto &ch : expr.children) {
+                    CollectComparisonConstants(*ch, bw, out);
+                }
             }
 
             // The outermost conditions of `expr`, each structurally distinct one
@@ -1868,9 +2018,10 @@ namespace cobra {
             if (cand.expr == nullptr) {
                 return false;
             }
+            auto normalized = boolean_reading::NormalizeBooleanConditions(*cand.expr, cand.bitwidth);
             std::vector< const Expr * > conditions;
             std::unordered_map< const Expr *, uint32_t > slot_of;
-            boolean_reading::CollectConditions(*cand.expr, cand.bitwidth, conditions, slot_of);
+            boolean_reading::CollectConditions(*normalized, cand.bitwidth, conditions, slot_of);
             return !conditions.empty();
         }
 
@@ -1901,9 +2052,10 @@ namespace cobra {
             }
             const uint32_t bw   = cand.bitwidth;
             const auto base     = static_cast< uint32_t >(cand.var_names.size());
+            auto normalized     = NormalizeBooleanConditions(*cand.expr, bw);
             std::vector< const Expr * > conditions;
             std::unordered_map< const Expr *, uint32_t > slot_of;
-            CollectConditions(*cand.expr, bw, conditions, slot_of);
+            CollectConditions(*normalized, bw, conditions, slot_of);
             // Each condition is a variable the search has to sweep, and a pair is
             // a question to the solver: past a handful there is neither.
             constexpr size_t kMaxConditions = 8;
@@ -1914,11 +2066,22 @@ namespace cobra {
             stats.boolean_conditions += conditions.size();
 
             // The same inputs for every condition, so that two are compared on
-            // the values they take together: random words and the boundary
-            // values a comparison or a sign turns on.
+            // the values they take together: random words, boundary values, and
+            // comparison constants (c, c-1, c+1) that comparisons turn on.
             constexpr int kProbes = 96;
             static const uint64_t kBoundary[] = { 0, 1, 2, ~uint64_t{ 0 }, ~uint64_t{ 0 } - 1,
                                                   uint64_t{ 1 } << 63, (uint64_t{ 1 } << 63) - 1 };
+            std::vector< uint64_t > interesting;
+            interesting.reserve(32);
+            for (const uint64_t b : kBoundary) {
+                const uint64_t m = b & Bitmask(bw);
+                if (!llvm::is_contained(interesting, m)) {
+                    interesting.push_back(m);
+                }
+            }
+            for (const Expr *cond : conditions) {
+                CollectComparisonConstants(*cond, bw, interesting);
+            }
             uint64_t state  = 0x9E3779B97F4A7C15ULL ^ cand.fingerprint.structure;
             const auto next = [&] {
                 state ^= state << 13;
@@ -1928,8 +2091,17 @@ namespace cobra {
             };
             std::vector< std::vector< uint64_t > > probes(kProbes, std::vector< uint64_t >(base));
             for (size_t round = 0; round < static_cast< size_t >(kProbes); ++round) {
-                for (auto &value : probes[round]) {
-                    value = (round < 16 ? kBoundary[next() % 7] : next()) & Bitmask(bw);
+                if (round < interesting.size()) {
+                    for (auto &value : probes[round]) {
+                        value = interesting[round];
+                    }
+                } else {
+                    for (auto &value : probes[round]) {
+                        value = (round < interesting.size() + 16
+                                     ? interesting[next() % interesting.size()]
+                                     : next())
+                            & Bitmask(bw);
+                    }
                 }
             }
             std::vector< std::vector< uint64_t > > seen(conditions.size());
@@ -1993,9 +2165,39 @@ namespace cobra {
                 }
             }
 
+            // Choose the cheapest condition in each merged equivalence class
+            // (preferring an explicit comparison over a multi-instruction bit-hack,
+            // then smallest AST node count) so the rewrite uses the cheapest IR
+            // condition regardless of operand traversal order.
+            const auto cond_rank = [&](uint32_t idx) {
+                return std::make_pair(
+                    IsComparison(conditions[idx]->kind) ? 0u : 1u, CountNodes(*conditions[idx])
+                );
+            };
+            std::vector< uint32_t > best_of(conditions.size());
+            for (uint32_t i = 0; i < conditions.size(); ++i) {
+                best_of[i] = i;
+            }
+            for (uint32_t slot = 0; slot < conditions.size(); ++slot) {
+                const uint32_t root = representative[slot];
+                if (cond_rank(slot) < cond_rank(best_of[root])) {
+                    best_of[root] = slot;
+                }
+            }
+            std::vector< uint32_t > final_rep(conditions.size());
+            std::vector< bool > final_neg(conditions.size(), false);
+            for (uint32_t slot = 0; slot < conditions.size(); ++slot) {
+                const uint32_t root = representative[slot];
+                const uint32_t best = best_of[root];
+                final_rep[slot]     = best;
+                final_neg[slot]     = (negated[slot] != negated[best]);
+            }
+            representative = std::move(final_rep);
+            negated        = std::move(final_neg);
+
             // The tree over its variables and one per class of conditions, then
             // only the variables it still reads, in that order.
-            auto abstracted = Abstract(*cand.expr, slot_of, representative, negated, base);
+            auto abstracted = Abstract(*normalized, slot_of, representative, negated, base);
             std::vector< bool > used(base + conditions.size(), false);
             UsedVariables(*abstracted, used);
             std::vector< uint32_t > compact(used.size(), 0);
@@ -2037,7 +2239,7 @@ namespace cobra {
                           .enabled_families = options.enabled_families,
                           .evaluator        = Evaluator::FromExpr(*abstracted, bw),
                           .demanded_mask    = cand.demanded_mask,
-                          .read_shifted_operand = options.unblock_shared_values };
+                          .read_shifted_operand = true };
             const auto sig = EvaluateBooleanSignature(*abstracted, variables, bw);
             // A tree that reads nothing but conditions is its table of values;
             // one that reads words as well goes to the search.
@@ -2770,6 +2972,309 @@ namespace cobra {
                 .affine_reading     = true });
         }
 
+        // Generic 1-variable two-valued comparison & constant probe
+        // (`zext(x == C)`, `sext(x == C)`, `select(x == C, v1, v0)`,
+        // `select(x <s 0, v1, v0)`, `select(x <u C, v1, v0)`). Unproved: only
+        // runs with `z3_verify` on, and `VerifyCandidate` proves it over all inputs.
+        OutcomeCache::Entry ProposeComparisonRewrite(
+            const MBACandidate &cand, const CobraPassOptions &options
+        ) {
+            if (!options.z3_verify || cand.expr == nullptr || cand.var_names.size() != 1
+                || cand.comparison_free_only || cand.bitwidth < 2 || cand.bitwidth > 64)
+            {
+                return nullptr;
+            }
+            const uint32_t bw   = cand.bitwidth;
+            const uint64_t mask = Bitmask(bw);
+            const uint64_t dm   = cand.demanded_mask & mask;
+            if (dm == 0) {
+                return nullptr;
+            }
+            const uint32_t lw = (!cand.leaf_widths.empty() && cand.leaf_widths[0] != 0
+                                 && cand.leaf_widths[0] < bw)
+                ? cand.leaf_widths[0]
+                : bw;
+            const uint64_t lmask = Bitmask(lw);
+            const LeafBits lb = !cand.leaf_bits.empty() ? cand.leaf_bits[0] : LeafBits{};
+            const auto constrain = [&](uint64_t v) {
+                return ((v & lmask) & ~lb.zero) | (lb.one & lmask);
+            };
+
+            // Collect candidate constants from the expression tree (`c`, `c-1`, `c+1`, `-c`)
+            // and bitmasks applied via `kAnd(_, Const)` so masked branchless zero/equality
+            // tests such as `(-(%x & 3)) & M` or `(((%x & 0xFFFFFFFF) ^ 1) - 1) >> 56` are
+            // detected directly at full-tree level.
+            llvm::SmallVector< uint64_t, 48 > tree_consts;
+            llvm::SmallVector< uint64_t, 8 > tree_masks;
+            const auto add_mask = [&](uint64_t m) {
+                m &= lmask;
+                if (m != 0 && m != lmask && tree_masks.size() < 8
+                    && !llvm::is_contained(tree_masks, m))
+                {
+                    tree_masks.push_back(m);
+                }
+            };
+            const auto add_c = [&](uint64_t v) {
+                const uint64_t cv = constrain(v);
+                if (tree_consts.size() < 48 && !llvm::is_contained(tree_consts, cv)) {
+                    tree_consts.push_back(cv);
+                }
+            };
+            add_c(0);
+            add_c(1);
+            add_c(lmask);
+            add_c(uint64_t{ 1 } << (lw - 1));
+            add_c((uint64_t{ 1 } << (lw - 1)) - 1);
+            if (lb.zero != 0) {
+                add_mask(~lb.zero & lmask);
+            }
+            {
+                std::vector< const Expr * > work{ cand.expr.get() };
+                while (!work.empty() && tree_consts.size() < 48) {
+                    const Expr *n = work.back();
+                    work.pop_back();
+                    if (n->kind == Expr::Kind::kAnd && n->children.size() == 2) {
+                        if (n->children[1]->kind == Expr::Kind::kConstant) {
+                            add_mask(n->children[1]->constant_val & mask);
+                        } else if (n->children[0]->kind == Expr::Kind::kConstant) {
+                            add_mask(n->children[0]->constant_val & mask);
+                        }
+                    }
+                    if (n->kind == Expr::Kind::kConstant) {
+                        const uint64_t c = n->constant_val & mask;
+                        add_c(c);
+                        add_c(c - 1);
+                        add_c(c + 1);
+                        add_c(0ULL - c);
+                        add_c(~c);
+                        if (lw < bw) {
+                            const uint64_t cl = c & lmask;
+                            add_c(cl);
+                            add_c(cl - 1);
+                            add_c(cl + 1);
+                            add_c((0ULL - cl) & lmask);
+                        }
+                    }
+                    for (const auto &ch : n->children) {
+                        work.push_back(ch.get());
+                    }
+                }
+            }
+            for (const uint64_t m : tree_masks) {
+                add_c(m);
+                add_c(~m);
+            }
+
+            std::vector< uint64_t > xs;
+            std::vector< uint64_t > ys;
+            xs.reserve(tree_consts.size() + 64);
+            ys.reserve(tree_consts.size() + 64);
+            uint64_t state = 0xC0B4A1D5EED51234ULL ^ cand.fingerprint.structure;
+            const auto next = [&] {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                return state;
+            };
+            for (const uint64_t c : tree_consts) {
+                xs.push_back(c);
+            }
+            for (unsigned i = 0; i < 64; ++i) {
+                xs.push_back(constrain(next()));
+            }
+
+            llvm::SmallVector< uint64_t, 4 > distinct;
+            for (const uint64_t x : xs) {
+                const uint64_t y = EvalExpr(*cand.expr, { x }, bw) & dm;
+                ys.push_back(y);
+                if (!llvm::is_contained(distinct, y)) {
+                    distinct.push_back(y);
+                    if (distinct.size() > 2) {
+                        return nullptr;
+                    }
+                }
+            }
+            if (distinct.empty()) {
+                return nullptr;
+            }
+            if (distinct.size() == 1) {
+                auto ans = Expr::Constant(distinct[0]);
+                if (!IsBetter(ComputeCost(*ans).cost, ComputeCost(*cand.expr).cost)) {
+                    return nullptr;
+                }
+                return std::make_shared< const CandidateOutcome >(CandidateOutcome{
+                    .expr = std::move(ans), .verified = false, .affine_reading = true });
+            }
+
+            const uint64_t v0 = distinct[0];
+            const uint64_t v1 = distinct[1];
+            const auto build_pick = [&](std::unique_ptr< Expr > cmp, uint64_t when_true,
+                                        uint64_t when_false) -> std::unique_ptr< Expr > {
+                when_true &= mask;
+                when_false &= mask;
+                if (when_false == 0 && when_true == 1) {
+                    return cmp;
+                }
+                if (when_false == 1 && when_true == 0) {
+                    return Expr::BitwiseXor(std::move(cmp), Expr::Constant(1));
+                }
+                if (when_false == 0 && when_true == mask) {
+                    return Expr::Negate(std::move(cmp));
+                }
+                if (when_false == mask && when_true == 0) {
+                    return Expr::Negate(Expr::BitwiseXor(std::move(cmp), Expr::Constant(1)));
+                }
+                // `ReadTwoValued` / `IRReconstructor` lowers `B ^ ((A ^ B) & -c)`
+                // directly into `select(cmp, A, B)` when `two_valued_selects` is on.
+                return Expr::BitwiseXor(
+                    Expr::Constant(when_false),
+                    Expr::BitwiseAnd(
+                        Expr::BitwiseXor(Expr::Constant(when_true), Expr::Constant(when_false)),
+                        Expr::Negate(std::move(cmp))
+                    )
+                );
+            };
+            const auto try_proposal = [&](std::unique_ptr< Expr > prop) -> OutcomeCache::Entry {
+                if (prop == nullptr) {
+                    return nullptr;
+                }
+                for (size_t i = 0; i < xs.size(); ++i) {
+                    if ((EvalExpr(*prop, { xs[i] }, bw) & dm) != ys[i]) {
+                        return nullptr;
+                    }
+                }
+                // `two_valued_selects` collapses `B ^ ((A ^ B) & -cmp)` to 2 LLVM ops
+                // (`icmp` + `select`), so accept whenever the input AST has >= 4 nodes
+                // or the proposal is strictly cheaper in AST cost.
+                if (CountNodes(*cand.expr) < 4
+                    && !IsBetter(ComputeCost(*prop).cost, ComputeCost(*cand.expr).cost))
+                {
+                    return nullptr;
+                }
+                return std::make_shared< const CandidateOutcome >(CandidateOutcome{
+                    .expr = std::move(prop), .verified = false, .affine_reading = true });
+            };
+            auto make_leaf = [&]() -> std::unique_ptr< Expr > {
+                return lw < bw ? Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(lmask))
+                               : Expr::Variable(0);
+            };
+
+            // 1. Equality against a unique witness value `x == C`.
+            for (const uint64_t rare : { v0, v1 }) {
+                const uint64_t common = (rare == v0) ? v1 : v0;
+                uint64_t witness      = 0;
+                unsigned hits         = 0;
+                for (size_t i = 0; i < xs.size(); ++i) {
+                    if (ys[i] == rare) {
+                        if (hits == 0 || xs[i] != witness) {
+                            witness = xs[i];
+                            ++hits;
+                            if (hits > 1) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (hits == 1) {
+                    auto cmp = Expr::CmpEq(make_leaf(), Expr::Constant(witness));
+                    if (auto found = try_proposal(build_pick(std::move(cmp), rare, common))) {
+                        return found;
+                    }
+                }
+                // 1b. Masked equality `(x & M) == witness` for bitmasks appearing in the tree.
+                for (const uint64_t m : tree_masks) {
+                    uint64_t mw      = 0;
+                    unsigned mhits   = 0;
+                    for (size_t i = 0; i < xs.size(); ++i) {
+                        if (ys[i] == rare) {
+                            const uint64_t xm = xs[i] & m;
+                            if (mhits == 0 || xm != mw) {
+                                mw = xm;
+                                ++mhits;
+                                if (mhits > 1) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (mhits == 1) {
+                        bool exact = true;
+                        for (size_t i = 0; i < xs.size(); ++i) {
+                            if (((xs[i] & m) == mw) != (ys[i] == rare)) {
+                                exact = false;
+                                break;
+                            }
+                        }
+                        if (exact) {
+                            auto cmp = Expr::CmpEq(
+                                Expr::BitwiseAnd(make_leaf(), Expr::Constant(m)),
+                                Expr::Constant(mw)
+                            );
+                            if (auto found = try_proposal(build_pick(std::move(cmp), rare, common))) {
+                                return found;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Sign bit test of the leaf at its own width `x <s 0`.
+            {
+                const uint64_t sign_bit = uint64_t{ 1 } << (lw - 1);
+                bool match_direct       = true;
+                bool match_inv          = true;
+                for (size_t i = 0; i < xs.size(); ++i) {
+                    const bool neg = (xs[i] & sign_bit) != 0;
+                    if ((neg ? v1 : v0) != ys[i]) {
+                        match_direct = false;
+                    }
+                    if ((neg ? v0 : v1) != ys[i]) {
+                        match_inv = false;
+                    }
+                }
+                if (match_direct || match_inv) {
+                    auto cmp = lw == bw
+                        ? Expr::CmpSlt(Expr::Variable(0), Expr::Constant(0))
+                        : Expr::CmpUlt(
+                              Expr::Constant(sign_bit - 1),
+                              Expr::BitwiseAnd(Expr::Variable(0), Expr::Constant(lmask))
+                          );
+                    const uint64_t wt = match_direct ? v1 : v0;
+                    const uint64_t wf = match_direct ? v0 : v1;
+                    if (auto found = try_proposal(build_pick(std::move(cmp), wt, wf))) {
+                        return found;
+                    }
+                }
+            }
+
+            // 3. Unsigned bound `x <u C` for tree constants.
+            for (const uint64_t bound : tree_consts) {
+                if (bound == 0) {
+                    continue;
+                }
+                bool match_direct = true;
+                bool match_inv    = true;
+                for (size_t i = 0; i < xs.size(); ++i) {
+                    const bool lt = xs[i] < bound;
+                    if ((lt ? v1 : v0) != ys[i]) {
+                        match_direct = false;
+                    }
+                    if ((lt ? v0 : v1) != ys[i]) {
+                        match_inv = false;
+                    }
+                }
+                if (match_direct || match_inv) {
+                    auto cmp          = Expr::CmpUlt(make_leaf(), Expr::Constant(bound));
+                    const uint64_t wt = match_direct ? v1 : v0;
+                    const uint64_t wf = match_direct ? v0 : v1;
+                    if (auto found = try_proposal(build_pick(std::move(cmp), wt, wf))) {
+                        return found;
+                    }
+                }
+            }
+            return nullptr;
+        }
+
         // `ProposeRewriteAsRead`, and where it finds nothing at all, the tree with
         // its masked leaves free (`ProposeFreeLeafRewrite`) and over the keyed
         // values of its leaves (`ProposeKeyedLeafRewrite`). A rewrite found but
@@ -2777,7 +3282,7 @@ namespace cobra {
         // and keying one only moves the constants.
         OutcomeCache::Entry ProposeRewrite(
             const MBACandidate &cand, const CobraPassOptions &options, SolveVerdict &verdict,
-            CobraStatistics &stats
+            CobraStatistics &stats, bool allow_comparison_probe = true
         ) {
             RestedOnUnknown() = false;
             const bool cut = cand.node_limit == kBooleanCutLimit;
@@ -2798,27 +3303,53 @@ namespace cobra {
             // it is the rewrite, and the readings after the search are not asked.
             const OutcomeCache::Entry affine =
                 options.affine_reading ? ProposeAffineRewrite(cand, stats) : nullptr;
-            // Short-circuit immediately when the cheap affine probe already found
-            // a constant or single-variable rewrite (cost <= 1): no search can beat
-            // 0 instructions, and skipping full synthesis avoids wasted work.
-            if (affine != nullptr && affine->expr != nullptr
-                && (affine->expr->kind == Expr::Kind::kConstant
-                    || affine->expr->kind == Expr::Kind::kVariable))
+            const OutcomeCache::Entry cmp_probe =
+                (allow_comparison_probe && !cut && cand.var_names.size() == 1)
+                ? compares_nothing(ProposeComparisonRewrite(cand, options))
+                : nullptr;
+            // If `cmp_probe` witnessed two distinct values on a 1-variable tree
+            // (by probing `tree_consts ± 1`), a constant proposed by `affine`
+            // from random probes alone is already refuted.
+            const bool affine_constant_refuted = affine != nullptr && affine->expr != nullptr
+                && affine->expr->kind == Expr::Kind::kConstant && cmp_probe != nullptr
+                && cmp_probe->expr != nullptr && cmp_probe->expr->kind != Expr::Kind::kConstant;
+            const OutcomeCache::Entry live_affine = affine_constant_refuted ? nullptr : affine;
+            // Short-circuit immediately when the cheap affine or comparison probe
+            // already found a constant or single-variable rewrite (cost <= 1): no
+            // search can beat 0 instructions, and skipping full synthesis avoids
+            // wasted work.
+            if (live_affine != nullptr && live_affine->expr != nullptr
+                && (live_affine->expr->kind == Expr::Kind::kConstant
+                    || live_affine->expr->kind == Expr::Kind::kVariable))
             {
                 verdict = SolveVerdict::kSolved;
-                return affine;
+                return live_affine;
+            }
+            if (cmp_probe != nullptr && cmp_probe->expr != nullptr
+                && cmp_probe->expr->kind == Expr::Kind::kConstant)
+            {
+                verdict = SolveVerdict::kSolved;
+                return cmp_probe;
             }
             // On a tie the sum: `lo + 1` and not `-(~lo)`, the form the rest of
             // LLVM reads and folds further.
             const auto or_affine = [&](OutcomeCache::Entry found) -> OutcomeCache::Entry {
-                if (affine == nullptr
-                    || (found != nullptr
-                        && IsBetter(ComputeCost(*found->expr).cost, ComputeCost(*affine->expr).cost)))
+                OutcomeCache::Entry best = std::move(found);
+                if (live_affine != nullptr
+                    && (best == nullptr
+                        || !IsBetter(ComputeCost(*best->expr).cost, ComputeCost(*live_affine->expr).cost)))
                 {
-                    return found;
+                    best    = live_affine;
+                    verdict = SolveVerdict::kSolved;
                 }
-                verdict = SolveVerdict::kSolved;
-                return affine;
+                if (cmp_probe != nullptr
+                    && (best == nullptr
+                        || IsBetter(ComputeCost(*cmp_probe->expr).cost, ComputeCost(*best->expr).cost)))
+                {
+                    best    = cmp_probe;
+                    verdict = SolveVerdict::kSolved;
+                }
+                return best;
             };
             auto outcome = compares_nothing(ProposeRewriteAsRead(cand, options, verdict, stats));
             if (outcome != nullptr) {
@@ -2827,7 +3358,9 @@ namespace cobra {
             if (cand.comparison_free_only) {
                 verdict = SolveVerdict::kUnsolved;
             }
-            if (affine != nullptr || verdict != SolveVerdict::kUnsolved || (cut && !cand.comparison_free_only)) {
+            if (live_affine != nullptr || cmp_probe != nullptr || verdict != SolveVerdict::kUnsolved
+                || (cut && !cand.comparison_free_only))
+            {
                 return or_affine(outcome);
             }
             // The cut taken for a `select` on a narrow comparison was read with its
@@ -3663,7 +4196,7 @@ namespace cobra {
                 }
                 capped->affine_reading = false;
                 auto verdict           = SolveVerdict::kUnsolved;
-                auto other             = ProposeRewrite(cand, *capped, verdict, stats);
+                auto other             = ProposeRewrite(cand, *capped, verdict, stats, false);
                 if (other == nullptr) {
                     return nullptr;
                 }
@@ -4713,9 +5246,15 @@ namespace cobra {
                 {
                     llvm::BinaryOperator *product;
                     ProductFactor factor;
+                    bool is_narrow = false;
                 };
                 // Products by constants, per value multiplied, in function order.
+                // Also record narrow products (`mul iM (trunc iN X), C` or `mul iM Y, C`
+                // where a wider `mul iN (zext iM Y), C` exists) so narrow-width copies
+                // of a shared product unify onto `trunc(shared_product)`.
                 llvm::MapVector< llvm::Value *, llvm::SmallVector< Member, 4 > > products;
+                llvm::SmallVector< std::tuple< llvm::BinaryOperator *, llvm::Value *, ProductFactor >, 8 >
+                    narrow_candidates;
                 for (auto &inst : llvm::instructions(f)) {
                     if (inst.hasMetadata(kind_)) {
                         inst.setMetadata(kind_, nullptr);
@@ -4734,9 +5273,49 @@ namespace cobra {
                             continue;
                         }
                         if (const auto factor = FactorOf(constant->getZExtValue(), width); factor && factor->odd != 1) {
-                            products[operand].push_back({ mul, *factor });
+                            products[operand].push_back({ mul, *factor, false });
+                            if (auto *tr = llvm::dyn_cast< llvm::TruncInst >(operand);
+                                tr != nullptr && tr->getSrcTy()->isIntegerTy()
+                                && tr->getSrcTy()->getIntegerBitWidth() <= 64)
+                            {
+                                narrow_candidates.emplace_back(mul, tr->getOperand(0), *factor);
+                            } else {
+                                narrow_candidates.emplace_back(mul, operand, *factor);
+                            }
                         }
                         break;
+                    }
+                }
+                // Attach narrow products whose base matches a wider product's base
+                // (either `trunc(wide_op)` or `wide_op = zext(narrow_op)`).
+                for (const auto &[narrow_mul, narrow_base, narrow_factor] : narrow_candidates) {
+                    const unsigned narrow_w = narrow_mul->getType()->getIntegerBitWidth();
+                    const uint64_t nmask    = Bitmask(narrow_w);
+                    for (auto &[wide_op, wide_list] : products) {
+                        if (!wide_op->getType()->isIntegerTy()
+                            || wide_op->getType()->getIntegerBitWidth() <= narrow_w)
+                        {
+                            continue;
+                        }
+                        bool matches_base = (wide_op == narrow_base);
+                        if (!matches_base) {
+                            if (const auto *ze = llvm::dyn_cast< llvm::ZExtInst >(wide_op);
+                                ze != nullptr && ze->getOperand(0) == narrow_base)
+                            {
+                                matches_base = true;
+                            }
+                        }
+                        if (!matches_base) {
+                            continue;
+                        }
+                        for (const auto &wm : wide_list) {
+                            if (!wm.is_narrow && (wm.factor.odd & nmask) == narrow_factor.odd) {
+                                ProductFactor lifted = narrow_factor;
+                                lifted.odd           = wm.factor.odd;
+                                wide_list.push_back({ narrow_mul, lifted, true });
+                                break;
+                            }
+                        }
                     }
                 }
                 // Replaced products are erased once every family is done: a product
@@ -4749,7 +5328,8 @@ namespace cobra {
                     llvm::SmallVector< Member, 4 > members;
                     for (const auto &member : all) {
                         if (!llvm::is_contained(dead, member.product)
-                            && llvm::is_contained(member.product->operands(), operand))
+                            && (member.is_narrow
+                                || llvm::is_contained(member.product->operands(), operand)))
                         {
                             members.push_back(member);
                         }
@@ -4773,7 +5353,8 @@ namespace cobra {
                         }
                         const bool related = llvm::any_of(family, [&](const Member &a) {
                             return llvm::any_of(family, [&](const Member &b) {
-                                return a.factor.shift != b.factor.shift || a.factor.negated != b.factor.negated;
+                                return a.is_narrow != b.is_narrow || a.factor.shift != b.factor.shift
+                                    || a.factor.negated != b.factor.negated;
                             });
                         });
                         if (!related) {
@@ -4818,7 +5399,7 @@ namespace cobra {
                         }
                         llvm::BinaryOperator *shared = nullptr;
                         for (const auto &member : family) {
-                            if (member.factor.shift == 0 && !member.factor.negated
+                            if (!member.is_narrow && member.factor.shift == 0 && !member.factor.negated
                                 && llvm::all_of(family, [&](const Member &other) {
                                        return other.product == member.product
                                            || dominators.dominates(member.product, other.product);
@@ -4851,15 +5432,23 @@ namespace cobra {
                             if (member.product == shared) {
                                 continue;
                             }
-                            if (member.factor.shift == 0 && !member.factor.negated) {
+                            if (!member.is_narrow && member.factor.shift == 0 && !member.factor.negated) {
                                 // The same product computed twice: it is `y`, for good.
                                 member.product->replaceAllUsesWith(shared);
                                 dead.push_back(member.product);
                                 merged_ = true;
                                 continue;
                             }
+                            if (member.is_narrow && !dominators.dominates(shared, member.product)) {
+                                continue;
+                            }
                             llvm::IRBuilder<> builder(member.product);
                             llvm::Value *value = shared;
+                            if (member.is_narrow) {
+                                value = builder.CreateTrunc(
+                                    value, member.product->getType(), "cobra.product"
+                                );
+                            }
                             if (member.factor.shift != 0) {
                                 value = builder.CreateShl(value, member.factor.shift, "cobra.product");
                             }
@@ -7062,7 +7651,8 @@ namespace cobra {
             const bool tier_b_non_full = options_.prioritize_tier_a_recuts && queued.node_limit != 0
                 && queued.root != nullptr && !is_tier_a_consumers(ConsumerMask(queued.root));
             if (speculation.Enabled() && !tier_b_non_full
-                && (queued.node_limit == 0 || queued.boundary_cut || IsSharedCutLimit(queued.node_limit))
+                && (queued.node_limit == 0 || queued.boundary_cut || IsSharedCutLimit(queued.node_limit)
+                    || IsDominatingCutLimit(queued.node_limit))
                 && queued.expr != nullptr && queued.root != nullptr && !queued.root->use_empty()
                 && !declined_loop_carried_candidate(queued)
                 && !cache.Find(keys.back()).has_value())
@@ -7105,6 +7695,25 @@ namespace cobra {
         // Rewrites applied so far in this run, and the roots they replaced.
         uint64_t rewrites_this_run = 0;
         llvm::DenseSet< const llvm::Value * > replaced_roots;
+
+        // Multi-root `kDyingInstructions` deadlock breaker: when two or more
+        // roots share an obfuscated MBA sub-DAG, rewriting any single root
+        // appears over-budget because the shared sub-DAG remains live for its
+        // sibling(s). Defer such candidates and approve a connected cluster
+        // only when committing the cluster strictly reduces total IR count
+        // (`joint_added < joint_dying.size()`).
+        struct DeferredSharedCandidate
+        {
+            size_t index            = 0;
+            llvm::Instruction *root = nullptr;
+            uint32_t node_limit     = 0;
+            size_t added_insns      = 0;
+            llvm::SmallPtrSet< const llvm::Instruction *, 32 > tree_set;
+            bool re_enqueued        = false;
+        };
+        std::vector< DeferredSharedCandidate > deferred_shared;
+        llvm::SmallDenseSet< std::pair< const llvm::Instruction *, uint32_t >, 16 >
+            deadlock_approved_roots;
 
         // `propagate_constant_roots`: the replaced values a constant now stands
         // for - roots rewritten to one, and the readers folded after them - and
@@ -7286,8 +7895,10 @@ namespace cobra {
                         asked |= use->get() == cand.root ? demanded_bits.MaskOfUse(*use) : 0;
                     }
                 }
+                const uint32_t demand_width =
+                    cand.slice_width != 0 ? cand.slice_width : cand.bitwidth;
                 const uint64_t now = CandidateDemand(
-                    cand.reader_uses.empty() ? demanded_bits.MaskOf(cand.root) : asked, cand.bitwidth,
+                    cand.reader_uses.empty() ? demanded_bits.MaskOf(cand.root) : asked, demand_width,
                     cand.slice_extension, !cand.sum_residual.empty()
                 );
                 if ((now & ~cand.demanded_mask) != 0) {
@@ -7343,12 +7954,15 @@ namespace cobra {
                 }
                 const bool boolean_groups =
                     !tier_b_capped && cand.node_limit == kBooleanCutLimit && options_.affine_reading;
+                const bool wide_cut_groups = !tier_b_capped
+                    && (IsSharedCutLimit(cand.node_limit) || IsDominatingCutLimit(cand.node_limit))
+                    && options_.affine_reading;
                 const bool more_shared = !tier_b_capped && IsSharedCutLimit(cand.node_limit);
                 const bool more_recut = !tier_b_capped && allow_recuts
                     && cand.node_limit > 0 && cand.node_limit < options_.max_recut_nodes;
                 // Only full roots start retry ladders; shared-cut and recut rungs advance
                 // strictly along their own ladder without cross-spawning other cut families.
-                if (!full_root && !boolean_groups && !more_shared && !more_recut) {
+                if (!full_root && !boolean_groups && !wide_cut_groups && !more_shared && !more_recut) {
                     return;
                 }
                 const auto retry_begin = std::chrono::steady_clock::now();
@@ -7357,10 +7971,10 @@ namespace cobra {
                 const MBACandidate *claimed = &cand;
                 std::optional< std::pair< uint32_t, SliceExtension > > read;
                 std::vector< MBACandidate > exact;
-                if (full_root && !tier_b_capped) {
+                if ((full_root || wide_cut_groups) && !tier_b_capped) {
                     read = SliceToRead(cand, options_, stats);
 #ifdef COBRA_HAS_Z3
-                    if (!read && options_.boolean_variables && options_.z3_verify && HoldsComparisonLeaf(cand)) {
+                    if (!read && options_.z3_verify && HoldsComparisonLeaf(cand)) {
                         exact = ExactNarrowReadingMbaCandidate(
                             cand, options_.min_ast_size, options_.max_vars, options_tag,
                             options_.cost_model, options_.max_tree_nodes, demanded
@@ -7378,6 +7992,13 @@ namespace cobra {
                             cand, read->first, read->second, options_.min_ast_size, options_.max_vars,
                             options_tag, options_.cost_model, options_.max_tree_nodes, demanded
                         );
+                        if (slices.empty() && claimed != &cand) {
+                            slices = SliceMbaCandidate(
+                                *claimed, read->first, read->second, options_.min_ast_size,
+                                options_.max_vars, options_tag, options_.cost_model,
+                                options_.max_tree_nodes, demanded
+                            );
+                        }
                         if (!slices.empty()) {
                             const auto claim =
                                 std::make_shared< const ExtensionClaim >(ExtensionClaim{
@@ -7395,7 +8016,9 @@ namespace cobra {
 
                 const auto sum_begin = std::chrono::steady_clock::now();
                 std::vector< MBACandidate > groups;
-                if (!tier_b_capped && allow_recuts && slices.empty() && (full_root || boolean_groups)) {
+                if (!tier_b_capped && allow_recuts && slices.empty()
+                    && (full_root || boolean_groups || wide_cut_groups))
+                {
                     ++stats.sum_group_roots;
                     groups = SumGroupSliceMbaCandidates(
                         cand, options_.min_ast_size, options_.max_vars, options_tag,
@@ -7421,14 +8044,19 @@ namespace cobra {
 
                 std::vector< MBACandidate > boolean;
 #ifdef COBRA_HAS_Z3
-                if (!tier_b_capped && full_root && options_.boolean_variables && options_.z3_verify) {
-                    const bool reads   = ReadsConditions(cand);
+                if (!tier_b_capped && full_root && options_.z3_verify) {
+                    const bool reads   = options_.boolean_variables && ReadsConditions(cand);
                     const bool selects = !reads && HoldsComparisonLeaf(cand);
                     if (reads || selects) {
-                        boolean = BooleanCutMbaCandidate(
-                            cand, options_.min_ast_size, options_.max_vars, options_tag,
-                            options_.cost_model, options_.max_tree_nodes, demanded
-                        );
+                        boolean = selects
+                            ? ExactNarrowReadingMbaCandidate(
+                                cand, options_.min_ast_size, options_.max_vars, options_tag,
+                                options_.cost_model, options_.max_tree_nodes, demanded
+                            )
+                            : BooleanCutMbaCandidate(
+                                cand, options_.min_ast_size, options_.max_vars, options_tag,
+                                options_.cost_model, options_.max_tree_nodes, demanded
+                            );
                         for (auto &reading : boolean) {
                             reading.comparison_free_only = selects;
                         }
@@ -7450,6 +8078,13 @@ namespace cobra {
                     cand, options_.min_ast_size, options_.max_vars, shared_limit,
                     options_tag, options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
+                auto dominating = full_root ? DominatingCutMbaCandidate(
+                    cand, options_.min_ast_size, options_.max_vars,
+                    options_tag, options_.cost_model, options_.max_tree_nodes, demanded
+                ) : std::vector< MBACandidate >{};
+                if (tier_b_capped && dominating.size() > 1) {
+                    dominating.resize(1);
+                }
                 stats.shared_nanoseconds += since(shared_begin);
                 auto extension = (!tier_b_capped && full_root) ? ExtensionCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
@@ -7558,6 +8193,9 @@ namespace cobra {
                 }
                 for (auto &cut : boolean) {
                     push_cut(cut, CandidateOrigin::kBooleanCut, true);
+                }
+                for (auto &cut : dominating) {
+                    push_cut(cut, CandidateOrigin::kSharedCut, true);
                 }
                 for (auto &cut : shared) {
                     push_cut(cut, CandidateOrigin::kSharedCut, true);
@@ -7858,7 +8496,8 @@ namespace cobra {
                 outcome->observed_min_added_ops.value.load(std::memory_order_relaxed);
             const size_t extra_ops =
                 cand.sum_residual.size() + rebuilt_gep
-                + (cand.slice_extension != SliceExtension::kNone ? 1 : 0);
+                + (cand.slice_extension != SliceExtension::kNone ? 1 : 0)
+                + (cand.slice_width != 0 ? 1 : 0);
 
             if (by_tree) {
                 if (floor_ops != UINT32_MAX
@@ -7904,7 +8543,35 @@ namespace cobra {
                     }
                 }
             }
-            if (!by_tree) {
+            // Count unpinned non-dying tree nodes that a sibling root's rewrite
+            // could free alongside this root (for multi-root deadlock breaking).
+            size_t pre_recoverable_budget = live_dying.size();
+            if (!by_tree && !for_readers_pre && live_dying.size() < cand.tree.size()) {
+                llvm::SmallPtrSet< const llvm::Instruction *, 32 > tree_set(
+                    cand.tree.begin(), cand.tree.end()
+                );
+                for (const auto *inst : cand.tree) {
+                    if (live_dying.contains(inst)) {
+                        continue;
+                    }
+                    const bool pinned_externally = llvm::any_of(inst->users(), [&](const llvm::User *u) {
+                        const auto *ui = llvm::dyn_cast< llvm::Instruction >(u);
+                        if (ui == nullptr || tree_set.contains(ui) || retired.contains(ui)
+                            || replaced_roots.contains(ui))
+                        {
+                            return false;
+                        }
+                        return llvm::isa< llvm::StoreInst, llvm::CallBase, llvm::ReturnInst,
+                                          llvm::AtomicRMWInst, llvm::AtomicCmpXchgInst >(ui);
+                    });
+                    if (!pinned_externally) {
+                        ++pre_recoverable_budget;
+                    }
+                }
+            }
+            const bool deadlock_approved =
+                deadlock_approved_roots.contains({ cand.root, cand.node_limit });
+            if (!by_tree && !deadlock_approved) {
                 // Under strict monotonicity (`added_insns <= removed_insns`),
                 // `for_readers_pre` (`live_dying.empty()`) can only succeed via
                 // `zero_add_fold` (`added_insns == 0`).
@@ -7912,8 +8579,11 @@ namespace cobra {
                     for_readers_pre
                     && (extra_ops > 0
                         || (floor_added != UINT32_MAX && floor_added > 0));
+                const bool may_defer_shared =
+                    !for_readers_pre && pre_recoverable_budget > live_dying.size()
+                    && extra_ops + 2 <= pre_recoverable_budget;
                 const bool guaranteed_over =
-                    !for_readers_pre && extra_ops > 0
+                    !for_readers_pre && !may_defer_shared && extra_ops > 0
                     && (extra_ops > live_dying.size()
                         || (extra_ops == live_dying.size()
                             && (extra_ops > 2 || extra_ops + 2 > tree_budget)));
@@ -7926,7 +8596,11 @@ namespace cobra {
                     const bool can_neutral_collapse =
                         min_added <= live_dying.size() && min_added <= 2
                         && min_tree + 2 <= tree_budget;
-                    floor_over = !can_zero_add && !can_strict_shrink && !can_neutral_collapse;
+                    const bool can_defer_shared =
+                        may_defer_shared && min_tree + 2 <= pre_recoverable_budget
+                        && min_added < pre_recoverable_budget;
+                    floor_over = !can_zero_add && !can_strict_shrink && !can_neutral_collapse
+                        && !can_defer_shared;
                 }
                 if (reader_over || guaranteed_over || floor_over) {
                     ++NumSkippedCost;
@@ -8067,7 +8741,7 @@ namespace cobra {
 
             LeafSupply leaf_supply;
             const bool poison_owed = cand.spans_freeze || cand.spans_select;
-            const auto poisoning   = poison_owed ? LeavesPoisoningTheRoot(cand, outcome->boolean_reading)
+            const auto poisoning   = poison_owed ? LeavesPoisoningTheRoot(cand, /*through_both_arms=*/true)
                                                  : llvm::DenseSet< const llvm::Value * >{};
             leaf_supply.values     = cand.leaf_values;
             leaf_supply.freeze_on_use.reserve(cand.leaf_values.size());
@@ -8220,11 +8894,23 @@ namespace cobra {
                 // and it is the one instruction the whole reading costs, against a
                 // tree the other width could not fold at all.
                 if (new_val != nullptr && cand.slice_extension != SliceExtension::kNone) {
-                    new_val = builder.CreateCast(
-                        cand.slice_extension == SliceExtension::kZero ? llvm::Instruction::ZExt
-                                                                      : llvm::Instruction::SExt,
-                        new_val, cand.root->getType(), "cobra.slice"
-                    );
+                    auto *wide_ty = cand.root->getType()->isIntegerTy()
+                        ? cand.root->getType()
+                        : llvm::Type::getIntNTy(cand.root->getContext(), cand.bitwidth);
+                    if (cand.slice_width != 0
+                        && cand.slice_width < new_val->getType()->getIntegerBitWidth())
+                    {
+                        auto *narrow_ty =
+                            llvm::Type::getIntNTy(cand.root->getContext(), cand.slice_width);
+                        new_val = builder.CreateTrunc(new_val, narrow_ty, "cobra.slice.trunc");
+                    }
+                    if (new_val->getType() != wide_ty) {
+                        new_val = builder.CreateCast(
+                            cand.slice_extension == SliceExtension::kZero ? llvm::Instruction::ZExt
+                                                                          : llvm::Instruction::SExt,
+                            new_val, wide_ty, "cobra.slice"
+                        );
+                    }
                 }
 
                 // And the summands the candidate left out of the root's sum
@@ -8468,7 +9154,78 @@ namespace cobra {
                             || (recoverable_budget > live_dying.size()
                                 && tree_cost + 2 <= recoverable_budget
                                 && added_insns <= 2 && new_muls == 0 && recoverable_budget >= 4));
-                    fits_budget = strict_shrink || zero_add_fold || neutral_tree_collapse;
+                    const bool cluster_approved =
+                        deadlock_approved && !for_readers_pre && tree_cost < recoverable_budget
+                        && added_insns < recoverable_budget;
+                    fits_budget =
+                        strict_shrink || zero_add_fold || neutral_tree_collapse || cluster_approved;
+                }
+                // Never accept a literal no-op rebuild that re-emits the exact same
+                // instruction (opcode, type, predicate, and operands) as `cand.root`,
+                // or converts a 1-step `gep i8, (inttoptr X), Y` into `inttoptr(add X, Y)`
+                // (which ping-pongs with InstCombine).
+                if (fits_budget) {
+                    bool is_noop_rebuild = (emitted.empty() && new_val == cand.root);
+                    if (!is_noop_rebuild && emitted.size() == 1 && new_val == emitted[0]
+                        && cand.root != nullptr)
+                    {
+                        const llvm::Instruction *built = emitted[0];
+                        const llvm::Instruction *root  = cand.root;
+                        if (const auto *root_gep = ByteGepOf(root)) {
+                            if (const auto *itp =
+                                    llvm::dyn_cast< llvm::IntToPtrInst >(root_gep->getPointerOperand());
+                                itp != nullptr && built->getOpcode() == llvm::Instruction::Add)
+                            {
+                                const llvm::Value *b0 = built->getOperand(0);
+                                const llvm::Value *b1 = built->getOperand(1);
+                                const llvm::Value *r0 = itp->getOperand(0);
+                                const llvm::Value *r1 = root_gep->getOperand(1);
+                                if ((b0 == r0 && b1 == r1) || (b0 == r1 && b1 == r0)) {
+                                    is_noop_rebuild = true;
+                                }
+                            }
+                        }
+                        if (!is_noop_rebuild && built->getOpcode() == root->getOpcode()
+                            && built->getType() == root->getType()
+                            && built->getNumOperands() == root->getNumOperands())
+                        {
+                            if (const auto *bc = llvm::dyn_cast< llvm::ICmpInst >(built)) {
+                                const auto *rc = llvm::cast< llvm::ICmpInst >(root);
+                                is_noop_rebuild =
+                                    (bc->getPredicate() == rc->getPredicate()
+                                     && bc->getOperand(0) == rc->getOperand(0)
+                                     && bc->getOperand(1) == rc->getOperand(1))
+                                    || (bc->getSwappedPredicate() == rc->getPredicate()
+                                        && bc->getOperand(0) == rc->getOperand(1)
+                                        && bc->getOperand(1) == rc->getOperand(0));
+                            } else {
+                                const auto *bi = llvm::dyn_cast< llvm::IntrinsicInst >(built);
+                                const auto *ri = llvm::dyn_cast< llvm::IntrinsicInst >(root);
+                                if ((bi == nullptr && ri == nullptr)
+                                    || (bi != nullptr && ri != nullptr
+                                        && bi->getIntrinsicID() == ri->getIntrinsicID()))
+                                {
+                                    bool exact_ops = true;
+                                    for (unsigned i = 0; i < built->getNumOperands(); ++i) {
+                                        if (built->getOperand(i) != root->getOperand(i)) {
+                                            exact_ops = false;
+                                            break;
+                                        }
+                                    }
+                                    if (exact_ops
+                                        || (root->isCommutative() && root->getNumOperands() == 2
+                                            && built->getOperand(0) == root->getOperand(1)
+                                            && built->getOperand(1) == root->getOperand(0)))
+                                    {
+                                        is_noop_rebuild = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (is_noop_rebuild) {
+                        fits_budget = false;
+                    }
                 }
                 const bool emitted_select = llvm::any_of(emitted, [](const llvm::Instruction *inst) {
                     return llvm::isa< llvm::SelectInst >(inst);
@@ -8488,6 +9245,117 @@ namespace cobra {
                     }
                 }
                 discard_rewrite();
+                // Multi-root `kDyingInstructions` deadlock check: if this root failed
+                // solely because internal nodes are shared with unpinned sibling(s),
+                // defer it and check whether a connected cluster of deferred siblings
+                // strictly shrinks total IR count (`joint_added < joint_dying.size()`).
+                if (!by_tree && !for_readers_pre && !deadlock_approved
+                    && pre_recoverable_budget > live_dying.size()
+                    && emitted.size() + reuse.reused.size() + rebuilt_gep + 2 <= pre_recoverable_budget
+                    && emitted.size() + rebuilt_gep < pre_recoverable_budget
+                    && deferred_shared.size() < 64)
+                {
+                    const bool already_deferred = llvm::any_of(
+                        deferred_shared, [&](const DeferredSharedCandidate &d) {
+                            return d.root == cand.root;
+                        }
+                    );
+                    if (!already_deferred) {
+                        DeferredSharedCandidate entry;
+                        entry.index       = index;
+                        entry.root        = cand.root;
+                        entry.node_limit  = cand.node_limit;
+                        entry.added_insns = emitted.size() + rebuilt_gep;
+                        entry.tree_set.insert(cand.tree.begin(), cand.tree.end());
+                        deferred_shared.push_back(std::move(entry));
+
+                        // BFS connected component of live deferred entries sharing tree nodes.
+                        llvm::SmallVector< size_t, 8 > cluster{ deferred_shared.size() - 1 };
+                        llvm::SmallDenseSet< size_t, 8 > in_cluster{ deferred_shared.size() - 1 };
+                        for (size_t ci = 0; ci < cluster.size(); ++ci) {
+                            const auto &cur = deferred_shared[cluster[ci]];
+                            for (size_t other = 0; other < deferred_shared.size(); ++other) {
+                                if (in_cluster.contains(other) || deferred_shared[other].re_enqueued) {
+                                    continue;
+                                }
+                                auto *oroot = deferred_shared[other].root;
+                                if (oroot == nullptr || oroot->use_empty()
+                                    || replaced_roots.contains(oroot) || retired.contains(oroot))
+                                {
+                                    continue;
+                                }
+                                const bool shares = llvm::any_of(
+                                    deferred_shared[other].tree_set,
+                                    [&](const llvm::Instruction *inst) {
+                                        return cur.tree_set.contains(inst);
+                                    }
+                                );
+                                if (shares) {
+                                    in_cluster.insert(other);
+                                    cluster.push_back(other);
+                                }
+                            }
+                        }
+
+                        if (cluster.size() >= 2) {
+                            llvm::SmallPtrSet< const llvm::Instruction *, 32 > union_tree;
+                            llvm::SmallPtrSet< const llvm::Instruction *, 32 > joint_dying;
+                            size_t joint_added = 0;
+                            for (size_t cidx : cluster) {
+                                const auto &de = deferred_shared[cidx];
+                                union_tree.insert(de.tree_set.begin(), de.tree_set.end());
+                                joint_dying.insert(de.root);
+                                joint_added += de.added_insns;
+                            }
+                            for (bool growing = true; growing;) {
+                                growing = false;
+                                for (const auto *ti : union_tree) {
+                                    if (joint_dying.contains(ti) || retired.contains(ti)
+                                        || replaced_roots.contains(ti))
+                                    {
+                                        continue;
+                                    }
+                                    const bool all_dead = llvm::all_of(ti->users(), [&](const llvm::User *u) {
+                                        const auto *ui = llvm::dyn_cast< llvm::Instruction >(u);
+                                        return ui != nullptr
+                                            && (joint_dying.contains(ui) || retired.contains(ui)
+                                                || replaced_roots.contains(ui));
+                                    });
+                                    if (all_dead) {
+                                        joint_dying.insert(ti);
+                                        growing = true;
+                                    }
+                                }
+                            }
+                            if (joint_added < joint_dying.size()) {
+                                const uint64_t rebuilding = since(rebuild_begin);
+                                stats.rebuild_nanoseconds += rebuilding;
+                                spent += rebuilding;
+                                account(false);
+                                llvm::SmallVector< std::pair< MBACandidate, CandidateOrigin >, 8 > to_queue;
+                                to_queue.reserve(cluster.size());
+                                for (size_t cidx : cluster) {
+                                    deferred_shared[cidx].re_enqueued = true;
+                                    const size_t cand_idx             = deferred_shared[cidx].index;
+                                    auto *croot                       = deferred_shared[cidx].root;
+                                    const auto cfp                    = candidates[cand_idx].fingerprint;
+                                    deadlock_approved_roots.insert(
+                                        { croot, deferred_shared[cidx].node_limit }
+                                    );
+                                    to_queue.emplace_back(std::move(candidates[cand_idx]), origins[cand_idx]);
+                                    candidates[cand_idx].root        = croot;
+                                    candidates[cand_idx].fingerprint = cfp;
+                                }
+                                for (auto &[moved, orig] : to_queue) {
+                                    candidates.push_back(std::move(moved));
+                                    origins.push_back(orig);
+                                    queue_key(candidates.back());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 ++NumSkippedCost;
                 LLVM_DEBUG(
                     llvm::dbgs() << "CoBRA: skipping — rewrite emits " << emitted.size()
@@ -8570,10 +9438,12 @@ namespace cobra {
             // root with the same slice makes its own claim.
             if (cand.slice_extension != SliceExtension::kNone) {
                 const auto claim_begin = std::chrono::steady_clock::now();
-                const auto claim         = cand.extension_claim == nullptr
-                            ? ClaimVerdict::kRefuted
-                            : ProveExtensionClaim(
-                          *cand.extension_claim, cand.bitwidth, cand.slice_extension, options_,
+                const uint32_t claim_width =
+                    cand.slice_width != 0 ? cand.slice_width : cand.bitwidth;
+                const auto claim = cand.extension_claim == nullptr
+                    ? ClaimVerdict::kRefuted
+                    : ProveExtensionClaim(
+                          *cand.extension_claim, claim_width, cand.slice_extension, options_,
                           stats
                       );
                 const uint64_t claiming = since(claim_begin);
@@ -8713,10 +9583,43 @@ namespace cobra {
             // `getelementptr` of the same type as the root rather than a cast.
             if (const auto *ptradd = ByteGepOf(cand.root)) {
                 llvm::IRBuilder<> rebuild(cand.root);
-                new_val = rebuild.CreateGEP(
-                    ptradd->getSourceElementType(),
-                    ByteGepBase(ptradd), { new_val }
-                );
+                if (ByteGepIntBase(ptradd) != nullptr) {
+                    // Preserve `gep(inttoptr(group), residual)` form when a sum-group
+                    // rewrite split off a single non-negated residual pointer/offset.
+                    llvm::BinaryOperator *res_add = nullptr;
+                    llvm::Value *res_term         = nullptr;
+                    llvm::Value *group_val        = nullptr;
+                    if (cand.sum_residual.size() == 1 && !cand.sum_residual[0].second) {
+                        res_add = llvm::dyn_cast< llvm::BinaryOperator >(new_val);
+                        if (res_add != nullptr && res_add->getOpcode() == llvm::Instruction::Add
+                            && res_add->hasNUses(0) && llvm::is_contained(emitted, res_add))
+                        {
+                            res_term = cand.sum_residual[0].first;
+                            if (res_add->getOperand(1) == res_term) {
+                                group_val = res_add->getOperand(0);
+                            } else if (res_add->getOperand(0) == res_term) {
+                                group_val = res_add->getOperand(1);
+                            }
+                        }
+                    }
+                    if (group_val != nullptr && res_term != nullptr) {
+                        llvm::Value *base_ptr = rebuild.CreateIntToPtr(group_val, ptradd->getType());
+                        new_val = rebuild.CreateGEP(
+                            ptradd->getSourceElementType(), base_ptr, { res_term }
+                        );
+                        emitted.erase(
+                            std::remove(emitted.begin(), emitted.end(), res_add), emitted.end()
+                        );
+                        res_add->eraseFromParent();
+                    } else {
+                        new_val = rebuild.CreateIntToPtr(new_val, ptradd->getType());
+                    }
+                } else {
+                    new_val = rebuild.CreateGEP(
+                        ptradd->getSourceElementType(),
+                        ByteGepBase(ptradd), { new_val }
+                    );
+                }
                 // The builder folds a constant base walked by a constant
                 // index into a constant expression, which carries no
                 // metadata; what it says about the root is then already said

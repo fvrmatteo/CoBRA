@@ -56,6 +56,11 @@ namespace cobra {
     // is a `getelementptr` again rather than a cast.
     const llvm::GetElementPtrInst *ByteGepOf(const llvm::Value *v);
     llvm::Value *ByteGepBase(const llvm::GetElementPtrInst *gep);
+    // If a byte-GEP chain walks from `inttoptr iN %base_int to ptr` (addrspace 0,
+    // N == pointer index width == every GEP index width <= 64), return that
+    // `inttoptr` so the detector reads `%base_int` as the initial summand of the
+    // chain and the pass reconstructs `inttoptr (simplified) to ptr`.
+    const llvm::IntToPtrInst *ByteGepIntBase(const llvm::GetElementPtrInst *gep);
 
     // What LLVM's value tracking knows of a leaf's bits: the ones always zero
     // and the ones always one, as masks over the tree width. A leaf is whatever
@@ -240,11 +245,18 @@ namespace cobra {
         // read the comparison together with the value it compares, and left it.
         bool comparison_free_only = false;
 
-        // For a slice: how the root is recovered from the `bitwidth` bits this
+        // For a slice: how the root is recovered from the low bits this
         // candidate reads of it. A rewrite replaces the root with that
         // extension of what the narrow bits were rewritten into, so the
         // replacement has the root's own type.
         SliceExtension slice_extension = SliceExtension::kNone;
+
+        // Width of the slice in bits when the candidate is read at full width
+        // under `demanded_mask = Bitmask(slice_width)` (full-width demanded
+        // slice fallback when narrow collection cannot traverse wide shifts or
+        // comparisons). Zero for ordinary narrow-collected slices (where
+        // `bitwidth` is the slice width) and non-slice candidates.
+        uint32_t slice_width = 0;
 
         // The claim `slice_extension` stands on, until it is proved. A slice
         // is read on probes saying its root is an extension of its low bits,
@@ -341,6 +353,47 @@ namespace cobra {
 
     constexpr bool IsReaderLimit(uint32_t node_limit) {
         return node_limit <= kReaderLimit && node_limit > kReaderLimit - kMaxReaderMasks;
+    }
+
+    // The `node_limit`s a dominating-node articulation cut carries
+    // (`DominatingCutMbaCandidate`): below the reader masks, up to three rungs
+    // (tightest reconvergent dominator, shallowest branching dominator, and
+    // deepest leaf dominator when distinct).
+    constexpr uint32_t kMaxDominatingCuts  = 3;
+    constexpr uint32_t kDominatingCutLimit = kReaderLimit - kMaxReaderMasks;
+
+    constexpr uint32_t DominatingCutNodeLimit(uint32_t index) {
+        return kDominatingCutLimit - index;
+    }
+
+    constexpr bool IsDominatingCutLimit(uint32_t node_limit) {
+        return node_limit <= kDominatingCutLimit
+            && node_limit > kDominatingCutLimit - kMaxDominatingCuts;
+    }
+
+    // Full-width demanded slices (`slice_width != 0`): distinct band below
+    // dominating cuts so `attempted` never collides with narrow slices or
+    // full-root candidates.
+    constexpr uint32_t kDemandedSliceLimit = kDominatingCutLimit - kMaxDominatingCuts;
+
+    constexpr uint32_t DemandedSliceNodeLimit(uint32_t width) {
+        return kDemandedSliceLimit - width;
+    }
+
+    constexpr bool IsDemandedSliceLimit(uint32_t node_limit) {
+        return node_limit < kDemandedSliceLimit
+            && node_limit >= kDemandedSliceLimit - kMaxSliceWidth;
+    }
+
+    constexpr uint32_t kDemandedSumGroupLimit = kDemandedSliceLimit - kMaxSliceWidth - 1;
+
+    constexpr uint32_t DemandedSumGroupNodeLimit(uint32_t index, uint32_t width) {
+        return kDemandedSumGroupLimit - (index * (kMaxSliceWidth + 1) + width);
+    }
+
+    constexpr bool IsDemandedSumGroupLimit(uint32_t node_limit) {
+        return node_limit <= kDemandedSumGroupLimit
+            && node_limit > kDemandedSumGroupLimit - kSumGroupRungs;
     }
 
     constexpr bool IsWholeSumGroupLimit(uint32_t node_limit) {
@@ -713,6 +766,17 @@ namespace cobra {
         const MBACandidate &cand, uint32_t min_ast_size, uint32_t max_vars,
         uint32_t max_shared_cuts, uint64_t options_tag,
         MbaCostModel cost_model = MbaCostModel::kTreeInstructions,
+        uint32_t max_tree_nodes = 0, const DemandedMaskFn &demanded = {}
+    );
+
+    // The same root as `cand`, re-collected over each internal instruction that
+    // dominates every path from `root` to its leaves: the root is then a pure
+    // 1-variable function of that articulation node, whatever lies beneath it.
+    // Emits at most two candidates (tightest reconvergent dominator and deepest
+    // dominator when distinct), or none when no internal node dominates all leaves.
+    std::vector< MBACandidate > DominatingCutMbaCandidate(
+        const MBACandidate &cand, uint32_t min_ast_size, uint32_t max_vars,
+        uint64_t options_tag, MbaCostModel cost_model = MbaCostModel::kTreeInstructions,
         uint32_t max_tree_nodes = 0, const DemandedMaskFn &demanded = {}
     );
 

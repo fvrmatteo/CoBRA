@@ -581,23 +581,45 @@ namespace cobra {
             if (const auto read = ReadTwoValued(expr, int_ty->getBitWidth())) {
                 const uint32_t width = int_ty->getBitWidth();
                 const bool compares  = IsComparison(read->source->kind);
+                uint32_t i1_leaf_idx = UINT32_MAX;
+                if (read->bit == 0 && read->source->kind == Expr::Kind::kVariable) {
+                    const uint32_t li = var_map.empty() ? read->source->var_index
+                                                        : var_map[read->source->var_index];
+                    if (li < candidate.leaf_values.size()
+                        && candidate.leaf_values[li]->getType()->isIntegerTy(1))
+                    {
+                        i1_leaf_idx = li;
+                    }
+                }
+                const bool is_i1_leaf = i1_leaf_idx != UINT32_MAX;
                 // Past what both build - the source's operands - the arithmetic
                 // spells the operators above the source (and a comparison as an
                 // `icmp` widened); the `select` spells the test of the bit and the
                 // pick.
                 const uint32_t written = Operators(expr) - Operators(*read->source) + (compares ? 2 : 0);
-                const uint32_t test    = compares || read->bit == 0 || read->bit + 1 == width ? 1 : 2;
+                const uint32_t test    = is_i1_leaf ? 0
+                    : (compares || read->bit == 0 || read->bit + 1 == width ? 1 : 2);
                 const uint32_t spelled = test + 1;
                 // Two values one bit apart are already all a reader learns from
                 // the known bits of the arithmetic, and `0` and `-1` from its
                 // range; the `select` is for the rest, and a `select` LLVM has no
                 // need of is one more instruction its folds have to see through.
+                // When the source is already an `icmp` or `i1` leaf, however, only
+                // `{0, 1}` and `{0, -1}` (which lower to a single `zext`/`sext`)
+                // beat a `select`.
                 const uint64_t apart = read->low ^ read->high;
-                const bool readable  = std::popcount(apart) < 2
-                    || ((read->low == 0 || read->high == 0) && apart == Bitmask(width));
+                const bool is_ext_pair =
+                    (read->low == 0 && (read->high == 1 || read->high == Bitmask(width)))
+                    || (read->high == 0 && (read->low == 1 || read->low == Bitmask(width)));
+                const bool readable = (compares || is_i1_leaf)
+                    ? is_ext_pair
+                    : (std::popcount(apart) < 2
+                       || ((read->low == 0 || read->high == 0) && apart == Bitmask(width)));
                 if (!readable && spelled <= written) {
                     llvm::Value *bit = nullptr;
-                    if (compares) {
+                    if (is_i1_leaf) {
+                        bit = leaf_value(i1_leaf_idx);
+                    } else if (compares) {
                         bit = condition(*read->source);
                     } else {
                         auto *source = build(*read->source);
