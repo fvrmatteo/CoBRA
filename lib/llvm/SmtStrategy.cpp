@@ -864,8 +864,18 @@ namespace cobra {
                 return Answer::kUntranslatable;
             }
 
+            const auto cancelled = [&] {
+                return stop.load(std::memory_order_relaxed)
+                    || (settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed));
+            };
+            if (cancelled()) {
+                return Answer::kUnknown;
+            }
             if (optimize) {
                 compiler.Optimize(*function);
+                if (cancelled()) {
+                    return Answer::kUnknown;
+                }
             }
 
             // A pipeline of the host's choosing may have built control flow,
@@ -904,6 +914,9 @@ namespace cobra {
                 Stats().compiled.fetch_add(1, std::memory_order_relaxed);
             }
 
+            if (cancelled()) {
+                return Answer::kUnknown;
+            }
             if (TryProveByProductAbstraction(terms, question, settings, stop, deadline)) {
                 return Answer::kEqual;
             }
@@ -1079,8 +1092,13 @@ namespace cobra {
                     }
                     bool timed_out = false;
                     Answer answer  = Answer::kUntranslatable;
+                    const bool cancelled = job->asker_answered.load(std::memory_order_relaxed)
+                        || (job->settings.cancel != nullptr
+                            && job->settings.cancel->load(std::memory_order_relaxed));
                     const auto budget = RemainingBudget(job->settings, job->deadline);
-                    if (!budget.has_value()) {
+                    if (cancelled) {
+                        answer = Answer::kUnknown;
+                    } else if (!budget.has_value()) {
                         answer    = Answer::kUnknown;
                         timed_out = true;
                     } else {
@@ -1303,11 +1321,15 @@ namespace cobra {
 
         Answer theirs          = Answer::kUntranslatable;
         bool theirs_timed_out  = false;
+        const bool cancelled   = settings.cancel != nullptr
+            && settings.cancel->load(std::memory_order_relaxed);
         if (job->state == RacePool::Job::kQueued) {
-            // No pool thread got to it: the question as built is asked here.
+            // No pool thread got to it: the question as built is asked here unless cancelled.
             job->state = RacePool::Job::kWithdrawn;
             lock.unlock();
-            if (const auto budget = RemainingBudget(settings, job->deadline)) {
+            if (cancelled) {
+                theirs = Answer::kUnknown;
+            } else if (const auto budget = RemainingBudget(settings, job->deadline)) {
                 theirs = Check(
                     lhs, rhs, var_names.size(), bitwidth, *budget, /*optimize=*/false, never, theirs_timed_out
                 );
@@ -1325,7 +1347,7 @@ namespace cobra {
             Stats().race_direct_won.fetch_add(1, std::memory_order_relaxed);
             return Result(theirs, theirs_timed_out, settings);
         }
-        if (mine == Answer::kUntranslatable && theirs == Answer::kUntranslatable) {
+        if (!cancelled && mine == Answer::kUntranslatable && theirs == Answer::kUntranslatable) {
             Stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
             return Z3VerifyExprs(lhs, rhs, var_names, bitwidth, remaining());
         }

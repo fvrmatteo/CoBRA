@@ -417,6 +417,11 @@ namespace cobra {
         // stderr. A check on the pass, for its tests; it changes no answer.
         bool check_demanded_bits = false;
 
+        // Prioritize Tier A roots (address/GEP, comparison/branch, call argument,
+        // return) for full retry-ladder recutting while restricting Tier B roots
+        // (stored value / other) to full-root + depth-1 recut + inner-root descent.
+        bool prioritize_tier_a_recuts = false;
+
         bool z3_verify = false;
         Z3VerificationSettings z3_settings;
         TechniqueFamily enabled_families = TechniqueFamily::kAll;

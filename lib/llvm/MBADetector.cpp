@@ -1003,6 +1003,32 @@ namespace cobra {
             return uint64_t{ 1 } << (ty->getIntegerBitWidth() - 1);
         }
 
+        // True when `cond` is a pure 1-bit expression whose leaves are strictly
+        // `trunc iN -> i1` (or `i1` constants), guaranteeing that every probe
+        // evaluates `cond` strictly inside `{0, 1}` with zero opaque `i1` leaves.
+        bool IsBitTestSelectCondition(const llvm::Value *cond, unsigned depth = 0) {
+            if (cond == nullptr || !cond->getType()->isIntegerTy(1) || depth > 4) {
+                return false;
+            }
+            if (llvm::isa< llvm::ConstantInt >(cond)) {
+                return true;
+            }
+            if (const auto *trunc = llvm::dyn_cast< llvm::TruncInst >(cond)) {
+                const auto *srcTy = trunc->getOperand(0)->getType();
+                return srcTy->isIntegerTy() && srcTy->getIntegerBitWidth() <= 64;
+            }
+            if (const auto *bin = llvm::dyn_cast< llvm::BinaryOperator >(cond)) {
+                const unsigned op = bin->getOpcode();
+                if (op == llvm::Instruction::And || op == llvm::Instruction::Or
+                    || op == llvm::Instruction::Xor)
+                {
+                    return IsBitTestSelectCondition(bin->getOperand(0), depth + 1)
+                        && IsBitTestSelectCondition(bin->getOperand(1), depth + 1);
+                }
+            }
+            return false;
+        }
+
         bool FitsTreeWidth(
             const llvm::Instruction *inst, uint32_t bw, NarrowReading narrow_comparisons = NarrowReading::kNone
         ) {
@@ -1055,22 +1081,23 @@ namespace cobra {
             }
 
             // A `select` is read with its condition, which takes a condition
-            // the tree reads: a constant, or a comparison at the tree's width
-            // (or, on the boolean cut, a narrower one it reads exactly). On any
-            // other condition the select stays a leaf, because it can be the
-            // answer: `2 * ((s - v) | v) - (v ^ (s - v))` is `s`, and read
-            // through `s` the tree holds its arms and condition instead, which
-            // no semilinear rewrite turns back into the select. Reading every
-            // select whatever its condition found more on some single-block
-            // functions of lifted code but less on whole replayed proof CFGs,
-            // and cost over a quarter of the pass's time on one and over half on
-            // another.
+            // the tree reads: a constant, a comparison at the tree's width
+            // (or, on the boolean cut, a narrower one it reads exactly), or a
+            // pure bit-test (`trunc iN -> i1` / 1-bit bitwise over `trunc`)
+            // selecting between two integer constants (`C2 + (C1 - C2) * bit`),
+            // keeping bit-selects algebraically correlated with their input leaf.
             if (inst->getOpcode() == llvm::Instruction::Select) {
                 if (!inst->getType()->isIntegerTy() || inst->getType()->getIntegerBitWidth() > bw) {
                     return false;
                 }
                 const auto *cond = inst->getOperand(0);
                 if (llvm::isa< llvm::ConstantInt >(cond)) {
+                    return true;
+                }
+                if (llvm::isa< llvm::ConstantInt >(inst->getOperand(1))
+                    && llvm::isa< llvm::ConstantInt >(inst->getOperand(2))
+                    && IsBitTestSelectCondition(cond))
+                {
                     return true;
                 }
                 const auto *cmp = llvm::dyn_cast< llvm::ICmpInst >(cond);

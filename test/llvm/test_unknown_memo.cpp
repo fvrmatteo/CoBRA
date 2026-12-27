@@ -77,3 +77,15 @@ TEST(UnknownMemo, KeysIgnoreVariableNames) {
         verify_detail::ExprQueryKey(*lhs, *rhs, { "x", "y" }, 64, settings)
     );
 }
+
+// Cooperative cancellation returns unknown immediately without polluting the cache.
+TEST(UnknownMemo, CooperativeCancelAbortsPromptly) {
+    auto lhs = Expr::Mul(Expr::Variable(0), Expr::Constant(0x9E3779B97F4A7C15ULL));
+    auto rhs = Expr::BitwiseXor(Expr::Variable(0), Expr::Constant(0x12345678ULL));
+    std::atomic< bool > cancel{ true };
+    auto settings   = Settings(Z3UnknownResultMode::kFail, SmtStrategy::kRace);
+    settings.cancel = &cancel;
+    const auto res  = VerifyExprsWithStrategy(*lhs, *rhs, { "a" }, 64, settings);
+    EXPECT_TRUE(res.unknown);
+    EXPECT_FALSE(res.equivalent);
+}

@@ -222,6 +222,11 @@ namespace cobra {
                 local_.Invalidate();
             }
 
+            void InvalidateAffected(llvm::ArrayRef< llvm::Instruction * > seeds) {
+                analysis_.reset();
+                local_.InvalidateAffected(seeds);
+            }
+
             // The bits of its operand `use` demands: what the user reads of the
             // value, which another reader of the same value may read more of.
             uint64_t MaskOfUse(llvm::Use &use) {
@@ -1458,12 +1463,15 @@ namespace cobra {
             if (options.z3_settings.constant_products != ConstantProductEncoding::kRelated) {
                 tag = mix(tag, 0x454E434FULL + static_cast< uint64_t >(options.z3_settings.constant_products));
             }
+            if (options.prioritize_tier_a_recuts) {
+                tag = mix(tag, 0x54494552ULL);
+            }
             // What the records mean changes with the pass itself as well as
             // with its settings: a host that keeps `!cobra.mba` on IR it saves
             // and loads again must not read a verdict an older build wrote
             // under another fingerprint or another set of techniques. Bumped
             // whenever either changes.
-            constexpr uint64_t kRecordVersion = 6;
+            constexpr uint64_t kRecordVersion = 7;
             tag = mix(tag, kRecordVersion);
             return tag;
         }
@@ -6998,6 +7006,19 @@ namespace cobra {
         stats.detect_nanoseconds += since(detect_begin);
         stats.detected = candidates.size();
 
+        const auto is_tier_a_consumers = [](uint32_t mask) {
+            constexpr uint32_t kTierAMask = ConsumerBit(CandidateConsumer::kPointerOffset)
+                | ConsumerBit(CandidateConsumer::kCompared)
+                | ConsumerBit(CandidateConsumer::kCallArgument)
+                | ConsumerBit(CandidateConsumer::kReturned);
+            return (mask & kTierAMask) != 0;
+        };
+        if (options_.prioritize_tier_a_recuts && candidates.size() > 1) {
+            std::stable_partition(candidates.begin(), candidates.end(), [&](const MBACandidate &c) {
+                return c.root != nullptr && is_tier_a_consumers(ConsumerMask(c.root));
+            });
+        }
+
         // What each queued candidate is, parallel to `candidates`: only these
         // first ones are expressions the function holds.
         std::vector< CandidateOrigin > origins(candidates.size(), CandidateOrigin::kDetected);
@@ -7038,7 +7059,9 @@ namespace cobra {
                     root_keys.push_back(keys.back());
                 }
             }
-            if (speculation.Enabled()
+            const bool tier_b_non_full = options_.prioritize_tier_a_recuts && queued.node_limit != 0
+                && queued.root != nullptr && !is_tier_a_consumers(ConsumerMask(queued.root));
+            if (speculation.Enabled() && !tier_b_non_full
                 && (queued.node_limit == 0 || queued.boundary_cut || IsSharedCutLimit(queued.node_limit))
                 && queued.expr != nullptr && queued.root != nullptr && !queued.root->use_empty()
                 && !declined_loop_carried_candidate(queued)
@@ -7290,6 +7313,22 @@ namespace cobra {
                 }
             };
 
+            // Everything the report wants to know about this candidate is read
+            // before the solve: afterwards the root may have been replaced, and
+            // what used to read it reads the rewrite instead.
+            const unsigned variables = static_cast< unsigned >(
+                std::min< size_t >(cand.var_names.size(), CobraStatistics::kMaxVariableRow)
+            );
+            // Asked unconditionally when policy or net-cost pricing needs it.
+            const uint32_t consumers =
+                (classify || options_.skip_loop_carried_phis || options_.prioritize_tier_a_recuts
+                 || !PricedByTree(cand, options_))
+                ? ConsumerMask(cand.root)
+                : 0U;
+            const auto consumer = PrimaryConsumer(consumers);
+            const bool tier_a =
+                !options_.prioritize_tier_a_recuts || is_tier_a_consumers(consumers);
+
             // Re-cuts first: they are the only candidates that read the same
             // operands this one did, so they are worth trying while the IR still
             // looks the way they were collected from.
@@ -7297,10 +7336,15 @@ namespace cobra {
             // Every list is built before any is queued: pushing can
             // reallocate `candidates`, and `cand` is a reference into it.
             const auto requeue_retries = [&](bool allow_recuts = true) {
-                const bool full_root      = cand.node_limit == 0;
-                const bool boolean_groups = cand.node_limit == kBooleanCutLimit && options_.affine_reading;
-                const bool more_shared    = IsSharedCutLimit(cand.node_limit);
-                const bool more_recut     = allow_recuts
+                const bool full_root = cand.node_limit == 0;
+                const bool tier_b_capped = options_.prioritize_tier_a_recuts && !tier_a;
+                if (tier_b_capped && !full_root) {
+                    return;
+                }
+                const bool boolean_groups =
+                    !tier_b_capped && cand.node_limit == kBooleanCutLimit && options_.affine_reading;
+                const bool more_shared = !tier_b_capped && IsSharedCutLimit(cand.node_limit);
+                const bool more_recut = !tier_b_capped && allow_recuts
                     && cand.node_limit > 0 && cand.node_limit < options_.max_recut_nodes;
                 // Only full roots start retry ladders; shared-cut and recut rungs advance
                 // strictly along their own ladder without cross-spawning other cut families.
@@ -7313,7 +7357,7 @@ namespace cobra {
                 const MBACandidate *claimed = &cand;
                 std::optional< std::pair< uint32_t, SliceExtension > > read;
                 std::vector< MBACandidate > exact;
-                if (full_root) {
+                if (full_root && !tier_b_capped) {
                     read = SliceToRead(cand, options_, stats);
 #ifdef COBRA_HAS_Z3
                     if (!read && options_.boolean_variables && options_.z3_verify && HoldsComparisonLeaf(cand)) {
@@ -7351,7 +7395,7 @@ namespace cobra {
 
                 const auto sum_begin = std::chrono::steady_clock::now();
                 std::vector< MBACandidate > groups;
-                if (allow_recuts && slices.empty() && (full_root || boolean_groups)) {
+                if (!tier_b_capped && allow_recuts && slices.empty() && (full_root || boolean_groups)) {
                     ++stats.sum_group_roots;
                     groups = SumGroupSliceMbaCandidates(
                         cand, options_.min_ast_size, options_.max_vars, options_tag,
@@ -7377,7 +7421,7 @@ namespace cobra {
 
                 std::vector< MBACandidate > boolean;
 #ifdef COBRA_HAS_Z3
-                if (full_root && options_.boolean_variables && options_.z3_verify) {
+                if (!tier_b_capped && full_root && options_.boolean_variables && options_.z3_verify) {
                     const bool reads   = ReadsConditions(cand);
                     const bool selects = !reads && HoldsComparisonLeaf(cand);
                     if (reads || selects) {
@@ -7393,23 +7437,26 @@ namespace cobra {
 #endif
 
                 const auto boundary_begin = std::chrono::steady_clock::now();
-                auto boundary = full_root ? BoundaryCutMbaCandidate(
+                auto boundary = (!tier_b_capped && full_root) ? BoundaryCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
                 stats.boundary_nanoseconds += since(boundary_begin);
                 const auto shared_begin = std::chrono::steady_clock::now();
+                const uint32_t shared_limit =
+                    tier_b_capped ? std::min< uint32_t >(options_.max_shared_cuts, 1U)
+                                  : options_.max_shared_cuts;
                 auto shared = (full_root || more_shared) ? SharedCutMbaCandidate(
-                    cand, options_.min_ast_size, options_.max_vars, options_.max_shared_cuts,
+                    cand, options_.min_ast_size, options_.max_vars, shared_limit,
                     options_tag, options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
                 stats.shared_nanoseconds += since(shared_begin);
-                auto extension = full_root ? ExtensionCutMbaCandidate(
+                auto extension = (!tier_b_capped && full_root) ? ExtensionCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
                 std::vector< MBACandidate > readers;
-                if (full_root && options_.unblock_shared_values && cand.reader_uses.empty()
+                if (!tier_b_capped && full_root && options_.unblock_shared_values && cand.reader_uses.empty()
                     && cand.root->getType()->isIntegerTy() && cand.root->getType()->getIntegerBitWidth() <= 64
                     && !cand.root->hasOneUse())
                 {
@@ -7446,14 +7493,17 @@ namespace cobra {
                                      << readers.size() << " reading(s)\n";
                     }
                 }
-                auto shifted = full_root ? ShiftedLeafCutMbaCandidate(
+                auto shifted = (!tier_b_capped && full_root) ? ShiftedLeafCutMbaCandidate(
                     cand, options_.min_ast_size, options_.max_vars, options_tag,
                     options_.cost_model, options_.max_tree_nodes, demanded
                 ) : std::vector< MBACandidate >{};
                 const auto recut_begin = std::chrono::steady_clock::now();
+                const uint32_t recut_limit =
+                    tier_b_capped ? std::min< uint32_t >(options_.max_recut_nodes, 6U)
+                                  : options_.max_recut_nodes;
                 auto recuts = (allow_recuts && (full_root || more_recut))
                     ? RecutMbaCandidate(
-                        cand, options_.min_ast_size, options_.max_vars, options_.max_recut_nodes,
+                        cand, options_.min_ast_size, options_.max_vars, recut_limit,
                         options_.max_recut_vars, options_tag, options_.cost_model, demanded
                     )
                     : std::vector< MBACandidate >{};
@@ -7533,18 +7583,6 @@ namespace cobra {
                 stats.ladder_nanoseconds += since(retry_begin);
             };
 
-            // Everything the report wants to know about this candidate is read
-            // before the solve: afterwards the root may have been replaced, and
-            // what used to read it reads the rewrite instead.
-            const unsigned variables = static_cast< unsigned >(
-                std::min< size_t >(cand.var_names.size(), CobraStatistics::kMaxVariableRow)
-            );
-            // Asked unconditionally when policy or net-cost pricing needs it.
-            const uint32_t consumers =
-                (classify || options_.skip_loop_carried_phis || !PricedByTree(cand, options_))
-                ? ConsumerMask(cand.root)
-                : 0U;
-            const auto consumer      = PrimaryConsumer(consumers);
             // Whether this candidate stands on a value a loop carries. The dominator tree
             // is built on demand, here as well as for the rewrites, because this question
             // is asked of every candidate.
@@ -8729,11 +8767,30 @@ namespace cobra {
                     }
                 }
             }
+            llvm::SmallVector< llvm::Instruction *, 32 > demand_seeds;
+            demand_seeds.push_back(cand.root);
+            if (auto *nvInst = llvm::dyn_cast< llvm::Instruction >(new_val)) {
+                demand_seeds.push_back(nvInst);
+            }
+            for (llvm::Instruction *ti : cand.tree) {
+                demand_seeds.push_back(ti);
+            }
+            for (llvm::Instruction *ei : emitted) {
+                demand_seeds.push_back(ei);
+            }
             if (for_readers) {
                 for (llvm::Use *use : reader_uses) {
+                    if (auto *u = llvm::dyn_cast< llvm::Instruction >(use->getUser())) {
+                        demand_seeds.push_back(u);
+                    }
                     use->set(new_val);
                 }
             } else {
+                for (llvm::User *user : cand.root->users()) {
+                    if (auto *u = llvm::dyn_cast< llvm::Instruction >(user)) {
+                        demand_seeds.push_back(u);
+                    }
+                }
                 cand.root->replaceAllUsesWith(new_val);
                 replaced_roots.insert(cand.root);
                 if (to_identity) {
@@ -8766,9 +8823,11 @@ namespace cobra {
                         constant_frontier.push_back(reader);
                         continue;
                     }
+                    demand_seeds.push_back(reader);
                     for (llvm::User *user : reader->users()) {
                         if (auto *next_reader = llvm::dyn_cast< llvm::Instruction >(user)) {
                             constant_readers.push_back(next_reader);
+                            demand_seeds.push_back(next_reader);
                         }
                     }
                     reader->replaceAllUsesWith(folded);
@@ -8777,9 +8836,10 @@ namespace cobra {
                     ++stats.constant_readers_folded;
                 }
             }
-            // What the oracle knew described the function before the
-            // replacement; the walk below asks about the readers after it.
-            demanded_bits.Invalidate();
+            // Incrementally invalidate only the demanded-bits cone affected by this
+            // rewrite (`LocalDemandedBits::InvalidateAffected`), preserving settled
+            // demand across untouched portions of the function.
+            demanded_bits.InvalidateAffected(demand_seeds);
             if (!root_readers.empty()) {
                 stats.reader_flags_dropped += DropAssumptionsOfReaders(root_readers, demanded_bits);
             }

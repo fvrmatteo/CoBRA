@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/KnownBits.h"
 
@@ -67,6 +68,12 @@ namespace cobra {
             known_.clear();
             work_this_epoch = 0;
         }
+
+        // Incremental invalidation: invalidate `known_` within LLVM's forward
+        // `computeKnownBits` horizon (depth 7) of `seeds`, and invalidate `settled_`
+        // across the backward operand cone of all affected instructions. Falls back
+        // to full `Invalidate()` if the affected cone exceeds half the cache.
+        void InvalidateAffected(llvm::ArrayRef< llvm::Instruction * > seeds);
 
         // How many instructions were settled, and how many of those by a
         // fixpoint over a region; regions declined for their size. The work

@@ -317,6 +317,72 @@ namespace cobra {
         return Answer(inst);
     }
 
+    void LocalDemandedBits::InvalidateAffected(llvm::ArrayRef< llvm::Instruction * > seeds) {
+        if (settled_.empty() && known_.empty()) {
+            return;
+        }
+        if (seeds.empty() || settled_.size() > 8192) {
+            Invalidate();
+            return;
+        }
+        using namespace llvm;
+        // 1. Forward pass up to depth 7 (covering LLVM's `computeKnownBits` max depth 6):
+        //    any user within this horizon may have cached stale `known_` operand bits.
+        SmallPtrSet< Instruction *, 32 > fwdVisited;
+        SmallVector< std::pair< Instruction *, unsigned >, 64 > fwdWork;
+        SmallVector< Instruction *, 64 > bwdWork;
+        SmallPtrSet< Instruction *, 32 > bwdVisited;
+        const auto enqueueBwd = [&](Instruction *inst) {
+            if (inst != nullptr && bwdVisited.insert(inst).second) {
+                bwdWork.push_back(inst);
+            }
+        };
+        for (Instruction *seed : seeds) {
+            if (seed == nullptr) {
+                continue;
+            }
+            enqueueBwd(seed);
+            if (fwdVisited.insert(seed).second) {
+                fwdWork.emplace_back(seed, 0u);
+            }
+        }
+        while (!fwdWork.empty()) {
+            auto [cur, depth] = fwdWork.pop_back_val();
+            known_.erase(cur);
+            enqueueBwd(cur);
+            if (depth >= 7u) {
+                continue;
+            }
+            for (User *user : cur->users()) {
+                if (auto *ui = dyn_cast< Instruction >(user);
+                    ui != nullptr && fwdVisited.insert(ui).second)
+                {
+                    fwdWork.emplace_back(ui, depth + 1u);
+                }
+            }
+        }
+        // 2. Backward pass over operand edges: demand flows strictly backward from users
+        //    to operands, so any instruction reaching an affected node may change demand.
+        const size_t cap = std::max< size_t >(256, settled_.size() / 2);
+        size_t visitedCount = 0;
+        while (!bwdWork.empty()) {
+            Instruction *cur = bwdWork.pop_back_val();
+            if (++visitedCount > cap) {
+                Invalidate();
+                return;
+            }
+            settled_.erase(cur);
+            known_.erase(cur);
+            for (Use &op : cur->operands()) {
+                if (auto *opInst = dyn_cast< Instruction >(op.get());
+                    opInst != nullptr && bwdVisited.insert(opInst).second)
+                {
+                    bwdWork.push_back(opInst);
+                }
+            }
+        }
+    }
+
     llvm::APInt LocalDemandedBits::Contribution(llvm::Use &use, const Settled &reader) {
         using namespace llvm;
         auto *user          = cast< Instruction >(use.getUser());
