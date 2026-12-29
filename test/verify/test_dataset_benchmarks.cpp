@@ -379,15 +379,19 @@ TEST(GAMBADataset, QSynthEA) {
     // Then +3 once BitwiseDecompose/HybridDecompose carry exact child evaluators
     // (B13), lifted competition groups propagate parent handles (B14), and
     // Classifier preserves degree tracking across Add (B18).
-    EXPECT_EQ(stats.simplified, 456);
-    EXPECT_EQ(stats.unsupported, 44);
+    // Then +33 once RunLiftArithmeticAtoms lifts arithmetic-rooted subtrees under
+    // binary bitwise operators (without hiding bodies under unary `~`),
+    // LowerNotOverArith handles `~` over any arithmetic-rooted child, and
+    // ResolveLiftedSubstitute runs post-substitution semilinear cleanup.
+    EXPECT_EQ(stats.simplified, 489);
+    EXPECT_EQ(stats.unsupported, 11);
     EXPECT_EQ(stats.failed_simplify, 0);
 
     // Every unsupported result carries a structured reason code.
     EXPECT_EQ(stats.has_structured_reason, stats.unsupported);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kVerifyFailed], 4);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kGuardFailed], 5);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kSearchExhausted], 34);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kVerifyFailed], 3);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kGuardFailed], 0);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kSearchExhausted], 8);
 
     // Decomposition cause frames propagated into cause_chain.
     // MixedRewrite unsupported outcomes should carry delegated

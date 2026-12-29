@@ -47,9 +47,14 @@ namespace cobra {
             });
         }
 
+        bool IsNotOverArithChild(const Expr &e) {
+            return e.kind == Expr::Kind::kAdd || e.kind == Expr::Kind::kMul
+                || e.kind == Expr::Kind::kNeg || IsPurelyArithmetic(e);
+        }
+
         bool HasNotOverArith(const Expr &e) {
             if (e.kind == Expr::Kind::kNot && !e.children.empty()
-                && IsPurelyArithmetic(*e.children[0]))
+                && IsNotOverArithChild(*e.children[0]))
             {
                 return true;
             }
@@ -66,7 +71,7 @@ namespace cobra {
             }
 
             if (e->kind == Expr::Kind::kNot && e->children.size() == 1
-                && IsPurelyArithmetic(*e->children[0]))
+                && IsNotOverArithChild(*e->children[0]))
             {
                 const uint64_t mask = (bitwidth == 64) ? UINT64_MAX : ((1ULL << bitwidth) - 1);
                 return Expr::Add(Expr::Negate(std::move(e->children[0])), Expr::Constant(mask));

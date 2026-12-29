@@ -4,6 +4,7 @@
 #include "JoinState.h"
 #include "OrchestratorPasses.h"
 #include "SemilinearPasses.h"
+#include "SimplifierInternal.h"
 #include "cobra/core/AnfTransform.h"
 #include "cobra/core/ArithmeticLowering.h"
 #include "cobra/core/AuxVarEliminator.h"
@@ -666,11 +667,95 @@ namespace cobra {
                 return pr;
             }
             auto cost_info = ComputeCost(*substituted);
+            std::vector< std::string > final_vars = cont.original_vars;
+
+            // Fast post-substitution semilinear pass: substituting lifted bindings
+            // often exposes newly linear cancellations across previously separated
+            // subtrees (e.g. `~(X | Y) - (X & Y) -> ~X - Y` where `X = -A - v1 - 2`
+            // and `Y = A + sext(v2)` cancels `A`).
+            if (HasFamily(ctx.opts.enabled_families, TechniqueFamily::kSemilinear)
+                && !ContainsComparison(*substituted)
+                && cost_info.cost.weighted_size <= 512)
+            {
+                auto clean_input = internal::HasNotOverArith(*substituted)
+                    ? internal::LowerNotOverArith(CloneExpr(*substituted), ctx.bitwidth)
+                    : CloneExpr(*substituted);
+                Options clean_opts               = ctx.opts;
+                clean_opts.bitwidth              = ctx.bitwidth;
+                clean_opts.demanded_mask         = UINT64_MAX;
+                clean_opts.enabled_families      = TechniqueFamily::kSemilinear;
+                clean_opts.evaluator             = *cont.original_eval;
+                clean_opts.skip_prune            = true;
+                clean_opts.skip_shift_identities = true;
+                auto clean_res = Simplify(
+                    cont.source_sig, cont.original_vars, clean_input.get(), clean_opts
+                );
+                if (clean_res.has_value()
+                    && clean_res->kind == SimplifyOutcome::Kind::kSimplified
+                    && clean_res->expr != nullptr)
+                {
+                    auto clean_cost = ComputeCost(*clean_res->expr);
+                    if (IsBetter(clean_cost.cost, cost_info.cost)) {
+                        auto clean_vars = clean_res->real_vars.empty()
+                            ? cont.original_vars
+                            : clean_res->real_vars;
+                        auto mapped_clean = CloneExpr(*clean_res->expr);
+                        bool map_ok       = true;
+                        if (clean_vars.size() < cont.original_vars.size()) {
+                            auto sup = TryBuildVarSupport(cont.original_vars, clean_vars);
+                            if (sup.has_value()) {
+                                RemapVarIndices(*mapped_clean, *sup);
+                            } else {
+                                map_ok = false;
+                            }
+                        }
+                        if (map_ok
+                            && FullWidthCheckEval(
+                                   *cont.original_eval, num_vars, *mapped_clean, ctx.bitwidth,
+                                   kResidualGateProbeCount
+                               )
+                                   .passed)
+                        {
+                            // Remap to the surviving variable subset in `cont.original_vars`.
+                            std::vector< uint32_t > used_idx;
+                            auto collect_used = [&](auto &self, const Expr &n) -> void {
+                                if (n.kind == Expr::Kind::kVariable) {
+                                    if (std::find(used_idx.begin(), used_idx.end(), n.var_index)
+                                        == used_idx.end())
+                                    {
+                                        used_idx.push_back(n.var_index);
+                                    }
+                                    return;
+                                }
+                                for (const auto &ch : n.children) { self(self, *ch); }
+                            };
+                            collect_used(collect_used, *mapped_clean);
+                            std::sort(used_idx.begin(), used_idx.end());
+                            std::vector< std::string > compressed_vars;
+                            compressed_vars.reserve(used_idx.size());
+                            std::vector< uint32_t > inv_map(cont.original_vars.size(), 0);
+                            for (size_t k = 0; k < used_idx.size(); ++k) {
+                                inv_map[used_idx[k]] = static_cast< uint32_t >(k);
+                                compressed_vars.push_back(cont.original_vars[used_idx[k]]);
+                            }
+                            if (!used_idx.empty() && used_idx.size() < cont.original_vars.size()) {
+                                RemapVarIndices(*mapped_clean, inv_map);
+                                substituted = std::move(mapped_clean);
+                                final_vars  = std::move(compressed_vars);
+                            } else {
+                                substituted = std::move(clean_res->expr);
+                                final_vars  = std::move(clean_vars);
+                            }
+                            cost_info = clean_cost;
+                        }
+                    }
+                }
+            }
 
             WorkItem cand_item;
             cand_item.payload = CandidatePayload{
                 .expr                              = std::move(substituted),
-                .real_vars                         = cont.original_vars,
+                .real_vars                         = std::move(final_vars),
                 .cost                              = cost_info.cost,
                 .producing_pass                    = winner.source_pass,
                 .needs_original_space_verification = false,

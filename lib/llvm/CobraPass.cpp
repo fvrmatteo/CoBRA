@@ -1472,7 +1472,7 @@ namespace cobra {
             // and loads again must not read a verdict an older build wrote
             // under another fingerprint or another set of techniques. Bumped
             // whenever either changes.
-            constexpr uint64_t kRecordVersion = 7;
+            constexpr uint64_t kRecordVersion = 8;
             tag = mix(tag, kRecordVersion);
             return tag;
         }
@@ -7895,6 +7895,9 @@ namespace cobra {
         // the roots queued again and not yet reached.
         llvm::DenseSet< const llvm::Value * > constant_values;
         llvm::DenseSet< const llvm::Instruction * > requeued_roots;
+        // How often each enclosing root was re-collected after an inner root
+        // inside its tree simplified to a smaller non-constant expression.
+        llvm::DenseMap< const llvm::Instruction *, unsigned > inner_recollected;
         // `unblock_shared_values`: how often each root was read again this run
         // because a value its tree shares was rewritten under it.
         llvm::DenseMap< const llvm::Instruction *, unsigned > shared_rereads;
@@ -9878,8 +9881,11 @@ namespace cobra {
                 options_.propagate_constant_roots && llvm::isa< llvm::ConstantInt >(new_val) && !for_readers;
             const bool to_identity = options_.propagate_constant_roots && !to_constant && !for_readers
                 && emitted.empty() && rebuilt_gep == 0 && shared_rereads[cand.root] < 2;
+            const bool to_inner_rewrite = !to_constant && !to_identity && !for_readers
+                && origins[index] == CandidateOrigin::kInnerRoot;
             llvm::SmallVector< llvm::Instruction *, 8 > constant_readers;
             llvm::SmallVector< llvm::Instruction *, 8 > identity_readers;
+            llvm::SmallVector< llvm::Instruction *, 8 > inner_readers;
             if (to_constant) {
                 for (llvm::User *user : cand.root->users()) {
                     if (auto *reader = llvm::dyn_cast< llvm::Instruction >(user)) {
@@ -9890,6 +9896,12 @@ namespace cobra {
                 for (llvm::User *user : cand.root->users()) {
                     if (auto *reader = llvm::dyn_cast< llvm::Instruction >(user)) {
                         identity_readers.push_back(reader);
+                    }
+                }
+            } else if (to_inner_rewrite) {
+                for (llvm::User *user : cand.root->users()) {
+                    if (auto *reader = llvm::dyn_cast< llvm::Instruction >(user)) {
+                        inner_readers.push_back(reader);
                     }
                 }
             }
@@ -9934,6 +9946,8 @@ namespace cobra {
             llvm::SmallVector< llvm::Instruction *, 8 > constant_frontier;
             if (to_identity) {
                 constant_frontier.append(identity_readers.begin(), identity_readers.end());
+            } else if (to_inner_rewrite) {
+                constant_frontier.append(inner_readers.begin(), inner_readers.end());
             }
             if (to_constant) {
                 constant_values.insert(cand.root);
@@ -10072,7 +10086,9 @@ namespace cobra {
                         return reader == nullptr || !arithmetic(reader);
                     });
                     if (read_elsewhere) {
-                        if (!requeued_roots.contains(at)) {
+                        if (!requeued_roots.contains(at)
+                            && (!to_inner_rewrite || inner_recollected[at] < 2))
+                        {
                             again.insert(at);
                         }
                         continue;
@@ -10090,6 +10106,9 @@ namespace cobra {
                         candidates.push_back(std::move(*fresh));
                         origins.push_back(CandidateOrigin::kRecollected);
                         requeued_roots.insert(root);
+                        if (to_inner_rewrite) {
+                            ++inner_recollected[root];
+                        }
                         ++stats.constant_roots_requeued;
                     }
                 }

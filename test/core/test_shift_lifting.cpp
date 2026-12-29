@@ -2,12 +2,14 @@
 
 #include "cobra/core/BitWidth.h"
 #include "cobra/core/Expr.h"
+#include "cobra/core/ExprCost.h"
 #include "cobra/core/ExprUtils.h"
 #include "cobra/core/SignatureEval.h"
 #include "cobra/core/Simplifier.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <random>
 #include <vector>
@@ -803,6 +805,260 @@ TEST(ShiftLiftingTest, HalfSubtractorAndHalfAdderShiftDifference) {
         for (int i = 0; i < 256; ++i) {
             const auto in = RandomInputs(rng, 2, 64);
             EXPECT_EQ(EvalOutcome(*res, vars, in, 64), Eval(*expr, in, 64));
+        }
+    }
+}
+
+TEST(ShiftLiftingTest, Chunk2AndChunk3CorpusCoreGaps) {
+    // 1) Chunk-2 #1 (`C1311DD4DBBDD645`): masked OR distribution + slice merge + known-zero mask drop.
+    //    `((((v0 & 0xFFFFFFFF) << 25) | (v1 & 0x1FFFFFF)) & 0xFFF80000) | ((v1 & 0x1FFFFFF) & 0x7FFFF)`
+    //    under `demanded = 0xC0000000FFFFFFFF` -> `((v0 & 0xFFFFFFFF) << 25) | (v1 & 0x1FFFFFF)`.
+    {
+        const std::vector< std::string > vars = { "v0", "v1" };
+        const uint64_t dem                    = 0xC0000000FFFFFFFFULL;
+        auto make_a = []() {
+            return Expr::Mul(
+                Expr::BitwiseAnd(Var(0), Const(0xFFFFFFFFULL)), Const(uint64_t{ 1 } << 25)
+            );
+        };
+        auto make_b = []() { return Expr::BitwiseAnd(Var(1), Const(0x1FFFFFFULL)); };
+        auto expr = Expr::BitwiseOr(
+            Expr::BitwiseAnd(Expr::BitwiseOr(make_a(), make_b()), Const(0xFFF80000ULL)),
+            Expr::BitwiseAnd(make_b(), Const(0x7FFFFULL))
+        );
+        auto sig = EvaluateBooleanSignature(*expr, 2, 64);
+        auto res = Simplify(sig, vars, expr.get(), MaskedOptions(64, dem));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_TRUE(IsBetter(ComputeCost(*res->expr).cost, ComputeCost(*expr).cost))
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(501);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 64) & dem, Eval(*expr, in, 64) & dem);
+        }
+        // Negative: at full 64-bit width, bits 32..56 of `v0 << 25` ARE masked out by `0xFFF80000`,
+        // so any full-width simplification must still agree on all 64 bits.
+        Options full_opts;
+        full_opts.bitwidth = 64;
+        auto res_full      = Simplify(sig, vars, expr.get(), full_opts);
+        ASSERT_TRUE(res_full.has_value());
+        if (res_full->kind == SimplifyOutcome::Kind::kSimplified) {
+            for (int i = 0; i < 256; ++i) {
+                const auto in = RandomInputs(rng, 2, 64);
+                EXPECT_EQ(EvalOutcome(*res_full, vars, in, 64), Eval(*expr, in, 64));
+            }
+        }
+    }
+
+    // 2) Chunk-2 #2 (`7EEC26EB634B7A51`): kAdd trailing-zero demand + generalized adjacent-shift XOR.
+    //    `(((x & ~0xF) - 32) >>u 5) ^ (x >>u 4)` under `demanded = 1` -> `(x - 16) >>u 5`.
+    {
+        const std::vector< std::string > vars = { "x" };
+        auto expr = Expr::BitwiseXor(
+            Expr::LogicalShr(
+                Expr::Add(
+                    Expr::BitwiseAnd(Var(0), Const(0xFFFFFFFFFFFFFFF0ULL)),
+                    Const(0ULL - 32ULL)
+                ),
+                5
+            ),
+            Expr::LogicalShr(Var(0), 4)
+        );
+        auto sig = EvaluateBooleanSignature(*expr, 1, 64);
+        auto res = Simplify(sig, vars, expr.get(), MaskedOptions(64, 1));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kXor))
+            << Render(*res->expr, res->real_vars);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kAnd))
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(502);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 64);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 64) & 1, Eval(*expr, in, 64) & 1);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 64) & 1, ((in[0] - 16ULL) >> 5) & 1);
+        }
+        // Opposite bit_{b+k} (`-delta`): `((x - 16) >>u 5) ^ (x >>u 4)` == `(x - 32) >>u 5` at bit 0.
+        auto expr_opp = Expr::BitwiseXor(
+            Expr::LogicalShr(Expr::Add(Var(0), Const(0ULL - 16ULL)), 5),
+            Expr::LogicalShr(Var(0), 4)
+        );
+        auto res_opp = Simplify(
+            EvaluateBooleanSignature(*expr_opp, 1, 64), vars, expr_opp.get(), MaskedOptions(64, 1)
+        );
+        ASSERT_TRUE(res_opp.has_value());
+        ASSERT_EQ(res_opp->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res_opp->expr, Expr::Kind::kXor));
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 64);
+            EXPECT_EQ(EvalOutcome(*res_opp, vars, in, 64) & 1, Eval(*expr_opp, in, 64) & 1);
+        }
+        // Negative: mismatched low `b + k` bits (`C1 = -15, C2 = 0`) must NOT mis-simplify.
+        auto expr_bad = Expr::BitwiseXor(
+            Expr::LogicalShr(Expr::Add(Var(0), Const(0ULL - 15ULL)), 5),
+            Expr::LogicalShr(Var(0), 4)
+        );
+        auto res_bad = Simplify(
+            EvaluateBooleanSignature(*expr_bad, 1, 64), vars, expr_bad.get(), MaskedOptions(64, 1)
+        );
+        ASSERT_TRUE(res_bad.has_value());
+        if (res_bad->kind == SimplifyOutcome::Kind::kSimplified) {
+            for (int i = 0; i < 256; ++i) {
+                const auto in = RandomInputs(rng, 1, 64);
+                EXPECT_EQ(EvalOutcome(*res_bad, vars, in, 64) & 1, Eval(*expr_bad, in, 64) & 1);
+            }
+        }
+    }
+
+    // 3) Chunk-2 #3 (`FE145C9C81BED354`): power-of-two `Lift()` distributing into `kXor` + narrowing polish.
+    //    `((x >>u 1) ^ 0x3FFBFFFF) - ((x + 0x80001) >>u 1)` (i32, `demanded = 0x3EE47FFC`) -> 1 op (`~x`).
+    {
+        const std::vector< std::string > vars = { "x" };
+        const uint64_t dem                    = 0x3EE47FFCULL;
+        auto expr = Expr::Add(
+            Expr::BitwiseXor(Expr::LogicalShr(Var(0), 1), Const(0x3FFBFFFFULL)),
+            Expr::Negate(Expr::LogicalShr(Expr::Add(Var(0), Const(0x80001ULL)), 1))
+        );
+        auto sig = EvaluateBooleanSignature(*expr, 1, 32);
+        auto res = Simplify(sig, vars, expr.get(), MaskedOptions(32, dem));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kShr))
+            << Render(*res->expr, res->real_vars);
+        EXPECT_LE(ComputeCost(*res->expr).cost.weighted_size, 4U)
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(503);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 32);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 32) & dem, Eval(*expr, in, 32) & dem);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 32) & dem, (~in[0]) & dem);
+        }
+    }
+
+    // 4) Chunk-3 Gap #5 (`2890434E521FFC4B`): `Lift()` distributing into `kOr`.
+    //    `((((x & 0xFFFF) >>u 1) | 0x7FFFFFFC) - ((-8 - (x & 0xFFFF)) >>u 1)) * 2 & 8` -> `(x + 4) & 8`.
+    {
+        const std::vector< std::string > vars = { "x" };
+        auto x16 = []() { return Expr::BitwiseAnd(Var(0), Const(0xFFFFULL)); };
+        auto sub = Expr::Add(
+            Expr::BitwiseOr(Expr::LogicalShr(x16(), 1), Const(0x7FFFFFFCULL)),
+            Expr::Negate(Expr::LogicalShr(
+                Expr::Add(Const(0xFFFFFFF8ULL), Expr::Negate(x16())), 1
+            ))
+        );
+        auto expr = Expr::BitwiseAnd(Expr::Mul(std::move(sub), Const(2)), Const(8));
+        auto sig  = EvaluateBooleanSignature(*expr, 1, 32);
+        Options full_opts;
+        full_opts.bitwidth = 32;
+        auto res = Simplify(sig, vars, expr.get(), full_opts);
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kShr))
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(504);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 32);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 32), Eval(*expr, in, 32));
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 32), ((in[0] & 0xFFFFULL) + 4ULL) & 8ULL);
+        }
+    }
+
+    // 5) Chunk-3 Gap #4 (`F8A5C5C53F19A747`): ceiling-division indicator `((-(x & 7)) >> 3 & 1) + (x >> 3)`.
+    {
+        const std::vector< std::string > vars = { "x" };
+        const uint64_t dem                    = 0x0FFFFFFFULL;
+        auto expr = Expr::Add(
+            Expr::BitwiseAnd(
+                Expr::LogicalShr(Expr::Negate(Expr::BitwiseAnd(Var(0), Const(7))), 3), Const(1)
+            ),
+            Expr::LogicalShr(Var(0), 3)
+        );
+        auto sig = EvaluateBooleanSignature(*expr, 1, 32);
+        auto res = Simplify(sig, vars, expr.get(), MaskedOptions(32, dem));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_LE(ComputeCost(*res->expr).cost.weighted_size, 4U)
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(505);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 32);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 32) & dem, Eval(*expr, in, 32) & dem);
+            EXPECT_EQ(
+                EvalOutcome(*res, vars, in, 32) & dem, (((in[0] + 7ULL) & 0xFFFFFFFFULL) >> 3) & dem
+            );
+        }
+    }
+
+    // 6) Chunk-3 Gap #2 (`353B3FF17CBCB8A6`): left-shifted operand peeling `X * 2` narrows `X` to `Bitmask(63)`.
+    {
+        const std::vector< std::string > vars = { "a", "b", "c" };
+        auto b_lo = []() { return Expr::BitwiseAnd(Var(1), Const(0xFFFFFFFFULL)); };
+        auto axorb = [&]() { return Expr::BitwiseXor(Var(0), b_lo()); };
+        auto part1 = Expr::LogicalShr(Expr::Add(axorb(), Var(0)), 1);
+        auto part2 = Expr::Add(
+            Expr::BitwiseAnd(axorb(), b_lo()), Expr::LogicalShr(b_lo(), 1)
+        );
+        auto diff = Expr::Add(std::move(part1), Expr::Negate(std::move(part2)));
+        auto expr = Expr::Mul(Expr::BitwiseOr(std::move(diff), Var(2)), Const(2));
+        auto sig  = EvaluateBooleanSignature(*expr, 3, 64);
+        Options full_opts;
+        full_opts.bitwidth = 64;
+        auto res = Simplify(sig, vars, expr.get(), full_opts);
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kShr))
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(506);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 3, 64);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 64), Eval(*expr, in, 64));
+        }
+    }
+
+    // 7) Chunk-3 Gaps #6 & #7 (`BB480A650B828588` / `4E841D2C07A04C78`):
+    //    `~(X | Y) - (X & Y)` where `X, Y` contain `sext`/`ashr` + shared sum `A` -> cancels `A`.
+    {
+        const std::vector< std::string > vars = { "v0", "v1", "v2" };
+        auto make_sext32 = [](uint32_t idx) {
+            return Expr::Add(
+                Expr::BitwiseXor(
+                    Expr::BitwiseAnd(Var(idx), Const(0xFFFFFFFFULL)), Const(0x80000000ULL)
+                ),
+                Const(0xFFFFFFFF80000000ULL)
+            );
+        };
+        auto make_a = [&]() {
+            return Expr::Add(make_sext32(0), Const(0ULL - 28158492787343632ULL));
+        };
+        auto make_x = [&]() {
+            return Expr::Add(Const(0ULL - 2ULL), Expr::Negate(Expr::Add(make_a(), Var(1))));
+        };
+        auto make_y = [&]() { return Expr::Add(make_a(), make_sext32(2)); };
+        auto inner  = Expr::Add(
+            Expr::BitwiseNot(Expr::BitwiseOr(make_x(), make_y())),
+            Expr::Negate(Expr::BitwiseAnd(make_x(), make_y()))
+        );
+        auto outer = Expr::BitwiseNot(CloneExpr(*inner));
+
+        Options full_opts;
+        full_opts.bitwidth = 64;
+        for (const Expr *target : { inner.get(), outer.get() }) {
+            auto sig = EvaluateBooleanSignature(*target, 3, 64);
+            auto res = Simplify(sig, vars, target, full_opts);
+            ASSERT_TRUE(res.has_value());
+            ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+            EXPECT_TRUE(IsBetter(ComputeCost(*res->expr).cost, ComputeCost(*target).cost))
+                << Render(*res->expr, res->real_vars);
+            // `v0` (`A`) must cancel completely!
+            EXPECT_EQ(std::find(res->real_vars.begin(), res->real_vars.end(), "v0"),
+                      res->real_vars.end())
+                << Render(*res->expr, res->real_vars);
+            std::mt19937_64 rng(507);
+            for (int i = 0; i < 256; ++i) {
+                const auto in = RandomInputs(rng, 3, 64);
+                EXPECT_EQ(EvalOutcome(*res, vars, in, 64), Eval(*target, in, 64));
+            }
         }
     }
 }

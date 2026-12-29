@@ -17,27 +17,15 @@ namespace cobra {
 
     namespace {
 
+        // Binary bitwise ops (`&`, `|`, `^`) are true semilinearity boundaries
+        // for arithmetic children; unary `~E` is linear (`-E - 1`) and must not
+        // hide an entire arithmetic body from lifting.
         bool IsBitwiseKind(Expr::Kind k) {
-            return k == Expr::Kind::kAnd || k == Expr::Kind::kOr || k == Expr::Kind::kXor
-                || k == Expr::Kind::kNot;
+            return k == Expr::Kind::kAnd || k == Expr::Kind::kOr || k == Expr::Kind::kXor;
         }
 
-        bool IsPureArithmetic(const Expr &e) {
-            switch (e.kind) {
-                case Expr::Kind::kConstant:
-                case Expr::Kind::kVariable:
-                    return true;
-                case Expr::Kind::kAdd:
-                case Expr::Kind::kMul:
-                case Expr::Kind::kNeg:
-                    break;
-                default:
-                    return false;
-            }
-            for (const auto &c : e.children) {
-                if (!IsPureArithmetic(*c)) { return false; }
-            }
-            return true;
+        bool IsArithmeticRoot(Expr::Kind k) {
+            return k == Expr::Kind::kAdd || k == Expr::Kind::kMul || k == Expr::Kind::kNeg;
         }
 
         struct LiftCandidate
@@ -51,9 +39,13 @@ namespace cobra {
         // the two sites would silently corrupt the rewrite (collected
         // atoms not replaced, or non-collected nodes replaced with
         // virtual variables).
+        //
+        // Any arithmetic-rooted subtree (`+`, `*`, `-`) directly under a bitwise
+        // operator breaks semilinearity — even when it internally holds casts/shifts
+        // (e.g. `sext`/`ashr`) — and lifting it exposes outer identities like
+        // `~(X | Y) - (X & Y) -> -X - Y - 1`.
         bool ShouldLift(const Expr &node, bool parent_is_bitwise) {
-            return parent_is_bitwise && IsPureArithmetic(node) && HasVarDep(node)
-                && node.kind != Expr::Kind::kVariable;
+            return parent_is_bitwise && IsArithmeticRoot(node.kind) && HasVarDep(node);
         }
 
         void CollectLiftableAtoms(

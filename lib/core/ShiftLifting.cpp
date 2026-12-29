@@ -185,12 +185,17 @@ namespace cobra {
                     if (HasShiftOverArithmetic(operand) || HasShiftWithin(operand, shift)) {
                         return nullptr;
                     }
-                    std::unique_ptr< Expr > remainder;
                     if (IsBitwiseAtom(operand)) {
-                        remainder = Expr::BitwiseAnd(
-                            CloneExpr(operand), Expr::Constant(Bitmask(static_cast< uint32_t >(amount)))
+                        const uint64_t keep_mask =
+                            (~Bitmask(static_cast< uint32_t >(amount))) & Bitmask(bitwidth);
+                        auto masked =
+                            Expr::BitwiseAnd(CloneExpr(operand), Expr::Constant(keep_mask));
+                        return Scale(
+                            std::move(masked), shift - static_cast< uint32_t >(amount), bitwidth
                         );
-                    } else if (amount == 1) {
+                    }
+                    std::unique_ptr< Expr > remainder;
+                    if (amount == 1) {
                         remainder = ParityOf(operand, bitwidth);
                     } else if (amount < bitwidth) {
                         // Generalize beyond `amount == 1`: in a sum `2^t * Q + A`, every
@@ -229,9 +234,32 @@ namespace cobra {
                         std::move(floored), shift - static_cast< uint32_t >(amount), bitwidth
                     );
                 }
+                case Expr::Kind::kAnd:
+                case Expr::Kind::kOr:
+                case Expr::Kind::kXor: {
+                    // Power-of-two scaling (`* 2^shift`, i.e. `<< shift`) distributes
+                    // over bitwise AND, OR, and XOR (`2^s * (L op R) == (2^s * L) op (2^s * R)`).
+                    // Keep shifts-over-arithmetic under bitwise ops declined (handled by
+                    // `RewriteShiftIdentities`), and distribute atom-shift expressions
+                    // (e.g. `(x >> s) ^ C` or `(x >> s) | C`) when both lifted children
+                    // remain pure shift-free bitwise atoms.
+                    if (HasShiftOverArithmetic(expr)) { return nullptr; }
+                    auto lhs = Lift(*expr.children[0], shift, bitwidth);
+                    auto rhs = Lift(*expr.children[1], shift, bitwidth);
+                    if (lhs && rhs && IsBitwiseAtom(*lhs) && IsBitwiseAtom(*rhs)) {
+                        if (expr.kind == Expr::Kind::kAnd) {
+                            return Expr::BitwiseAnd(std::move(lhs), std::move(rhs));
+                        }
+                        if (expr.kind == Expr::Kind::kOr) {
+                            return Expr::BitwiseOr(std::move(lhs), std::move(rhs));
+                        }
+                        return Expr::BitwiseXor(std::move(lhs), std::move(rhs));
+                    }
+                    return Scale(CloneExpr(expr), shift, bitwidth);
+                }
                 default:
-                    // A bitwise operator or a comparison: scaling does not
-                    // distribute into it, so what it holds stays an atom - and
+                    // Comparisons and other non-distributive ops: scaling does not
+                    // distribute into them, so what they hold stays an atom - and
                     // a shift over arithmetic is no atom.
                     if (HasShiftOverArithmetic(expr)) { return nullptr; }
                     return Scale(CloneExpr(expr), shift, bitwidth);
@@ -333,6 +361,9 @@ namespace cobra {
                     mask_side == expr.children[1].get() ? *expr.children[0] : *expr.children[1];
                 const uint64_t mask = EvalConstantExpr(*mask_side, bitwidth);
                 if ((mask & low) != 0) { return nullptr; }
+                if (auto exact = DivideByPowerOfTwo(operand, shift, bitwidth, width)) {
+                    return Expr::BitwiseAnd(std::move(exact), Expr::Constant(mask >> shift));
+                }
                 return Expr::BitwiseAnd(
                     Expr::LogicalShr(CloneExpr(operand), shift), Expr::Constant(mask >> shift)
                 );
@@ -855,9 +886,78 @@ namespace cobra {
 
                 // 2b. Carry-rounding merge:
                 //     `lshr(((X * 2^s) & (M << s)) + (c * 2^s), s + k) + lshr(X, k)`
-                //     -> `lshr(X + c, k)` when `top_w + k <= bitwidth`.
+                //     -> `lshr(X + c, k)` when `top_w + k <= bitwidth`,
+                //     plus ceiling-division indicator:
+                //     `(((-(X & M)) >>u s) & 1) + (X >>u k)` -> `(X + M) >>u k`
+                //     for `M = Bitmask(k)`, `k <= s < bitwidth`, `top_w + k <= bitwidth`.
                 for (size_t i = 0; !rcr1_only && i < terms.size(); ++i) {
-                    if (!terms[i].expr || terms[i].expr->kind != Expr::Kind::kShr
+                    if (!terms[i].expr) { continue; }
+                    // Ceiling-division remainder indicator `((-(X & M)) >>u s) & 1`.
+                    if (terms[i].expr->kind == Expr::Kind::kAnd
+                        && terms[i].expr->children.size() == 2)
+                    {
+                        const Expr *shr_e = nullptr;
+                        if (IsConstantEqual(*terms[i].expr->children[1], 1, bitwidth)) {
+                            shr_e = terms[i].expr->children[0].get();
+                        } else if (IsConstantEqual(*terms[i].expr->children[0], 1, bitwidth)) {
+                            shr_e = terms[i].expr->children[1].get();
+                        }
+                        if (shr_e != nullptr && shr_e->kind == Expr::Kind::kShr
+                            && shr_e->children.size() == 1 && shr_e->constant_val >= 1
+                            && shr_e->constant_val < bitwidth
+                            && shr_e->children[0]->kind == Expr::Kind::kNeg
+                            && shr_e->children[0]->children.size() == 1)
+                        {
+                            const Expr &neg_in = *shr_e->children[0]->children[0];
+                            if (neg_in.kind == Expr::Kind::kAnd && neg_in.children.size() == 2) {
+                                const Expr *rem_base = nullptr;
+                                uint64_t rem_mask    = 0;
+                                if (IsConstantSubtree(*neg_in.children[1])) {
+                                    rem_base = neg_in.children[0].get();
+                                    rem_mask = EvalConstantExpr(*neg_in.children[1], bitwidth) & full;
+                                } else if (IsConstantSubtree(*neg_in.children[0])) {
+                                    rem_base = neg_in.children[1].get();
+                                    rem_mask = EvalConstantExpr(*neg_in.children[0], bitwidth) & full;
+                                }
+                                if (rem_base != nullptr && rem_mask != 0
+                                    && ((rem_mask + 1ULL) & rem_mask) == 0)
+                                {
+                                    const auto k =
+                                        static_cast< uint32_t >(std::popcount(rem_mask));
+                                    if (k <= shr_e->constant_val && top_w + k <= bitwidth) {
+                                        for (size_t j = 0; j < terms.size(); ++j) {
+                                            if (i == j || !terms[j].expr
+                                                || terms[j].neg != terms[i].neg
+                                                || terms[j].expr->kind != Expr::Kind::kShr
+                                                || terms[j].expr->constant_val != k
+                                                || terms[j].expr->children.size() != 1)
+                                            {
+                                                continue;
+                                            }
+                                            if (ExprStructurallyEqual(
+                                                    *terms[j].expr->children[0], *rem_base
+                                                ))
+                                            {
+                                                terms[j].expr = Expr::LogicalShr(
+                                                    Expr::Add(
+                                                        CloneExpr(*rem_base),
+                                                        Expr::Constant(rem_mask)
+                                                    ),
+                                                    k
+                                                );
+                                                terms[i].expr.reset();
+                                                local_changed    = true;
+                                                strictly_reduced = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!terms[i].expr) { continue; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (terms[i].expr->kind != Expr::Kind::kShr
                         || terms[i].expr->children.size() != 1)
                     {
                         continue;
