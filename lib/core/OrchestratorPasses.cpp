@@ -969,6 +969,7 @@ namespace cobra {
                 }
             );
         }
+        cont.outer_expr         = CloneExpr(*skel->outer_expr);
         cont.outer_vars         = skel->outer_ctx.vars;
         cont.original_var_count = skel->original_var_count;
         cont.original_vars =

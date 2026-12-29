@@ -97,6 +97,7 @@ namespace cobra {
     struct LiftedSubstituteCont
     {
         std::vector< LiftedBinding > bindings;
+        std::unique_ptr< Expr > outer_expr;
         std::vector< std::string > outer_vars;
         uint32_t original_var_count = 0;
         std::optional< Evaluator > original_eval;

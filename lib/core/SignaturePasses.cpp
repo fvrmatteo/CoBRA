@@ -587,7 +587,168 @@ namespace cobra {
                 }
             };
 
+            auto try_simplify_repeated_bindings =
+                [&](const Expr &shell_expr,
+                    const std::optional< ExprCost > &cost_to_beat) -> std::optional< WorkItem > {
+                bool all_repeated = !cont.bindings.empty();
+                for (const auto &b : cont.bindings) {
+                    if (b.kind != LiftedValueKind::kRepeatedSubexpression
+                        || b.subtree == nullptr)
+                    {
+                        all_repeated = false;
+                        break;
+                    }
+                }
+                if (!all_repeated || !cont.original_eval.has_value()
+                    || ctx.opts.demanded_recursion_depth >= 2)
+                {
+                    return std::nullopt;
+                }
+                std::vector< LiftedBinding > improved_bindings;
+                improved_bindings.reserve(cont.bindings.size());
+                bool any_improved   = false;
+                const auto num_vars = static_cast< uint32_t >(cont.original_vars.size());
+                for (const auto &b : cont.bindings) {
+                    std::unique_ptr< Expr > best_sub = CloneExpr(*b.subtree);
+                    const auto orig_sub_cost         = ComputeCost(*b.subtree).cost;
+                    if (orig_sub_cost.weighted_size <= 512) {
+                        auto sub_clone = CloneExpr(*b.subtree);
+                        std::vector< uint32_t > used_idx;
+                        auto collect_used = [&](auto &self, const Expr &n) -> void {
+                            if (n.kind == Expr::Kind::kVariable) {
+                                if (std::find(used_idx.begin(), used_idx.end(), n.var_index)
+                                    == used_idx.end())
+                                {
+                                    used_idx.push_back(n.var_index);
+                                }
+                                return;
+                            }
+                            for (const auto &ch : n.children) { self(self, *ch); }
+                        };
+                        collect_used(collect_used, *sub_clone);
+                        std::sort(used_idx.begin(), used_idx.end());
+                        std::vector< std::string > sub_vars;
+                        sub_vars.reserve(used_idx.size());
+                        std::vector< uint32_t > fwd_map(cont.original_vars.size(), 0);
+                        for (size_t k = 0; k < used_idx.size(); ++k) {
+                            if (used_idx[k] < cont.original_vars.size()) {
+                                fwd_map[used_idx[k]] = static_cast< uint32_t >(k);
+                                sub_vars.push_back(cont.original_vars[used_idx[k]]);
+                            }
+                        }
+                        if (sub_vars.size() == used_idx.size() && !sub_vars.empty()) {
+                            RemapVarIndices(*sub_clone, fwd_map);
+                            Options sub_opts                  = ctx.opts;
+                            sub_opts.bitwidth                 = ctx.bitwidth;
+                            sub_opts.demanded_mask            = UINT64_MAX;
+                            sub_opts.evaluator                = Evaluator{};
+                            sub_opts.demanded_recursion_depth = static_cast< uint8_t >(
+                                ctx.opts.demanded_recursion_depth + 1
+                            );
+                            auto sub_sig = EvaluateBooleanSignature(
+                                *sub_clone, static_cast< uint32_t >(sub_vars.size()),
+                                ctx.bitwidth
+                            );
+                            auto sub_res = Simplify(sub_sig, sub_vars, sub_clone.get(), sub_opts);
+                            if (sub_res.has_value()
+                                && sub_res->kind == SimplifyOutcome::Kind::kSimplified
+                                && sub_res->expr != nullptr
+                                && IsBetter(ComputeCost(*sub_res->expr).cost, orig_sub_cost))
+                            {
+                                auto mapped_sub = CloneExpr(*sub_res->expr);
+                                auto res_vars   = sub_res->real_vars.empty()
+                                    ? sub_vars
+                                    : sub_res->real_vars;
+                                auto sup = TryBuildVarSupport(cont.original_vars, res_vars);
+                                if (sup.has_value()) {
+                                    RemapVarIndices(*mapped_sub, *sup);
+                                    best_sub     = std::move(mapped_sub);
+                                    any_improved = true;
+                                }
+                            }
+                        }
+                    }
+                    improved_bindings.push_back(
+                        LiftedBinding{
+                            .kind             = b.kind,
+                            .outer_var_index  = b.outer_var_index,
+                            .subtree          = std::move(best_sub),
+                            .structural_hash  = b.structural_hash,
+                            .original_support = b.original_support,
+                        }
+                    );
+                }
+                if (!any_improved) { return std::nullopt; }
+                auto rebuilt =
+                    SubstituteBindings(shell_expr, improved_bindings, cont.original_var_count);
+                auto rebuilt_cost   = ComputeCost(*rebuilt);
+                const bool improves = !cost_to_beat.has_value()
+                    || IsBetter(rebuilt_cost.cost, *cost_to_beat);
+                if (!improves
+                    || !FullWidthCheckEval(
+                            *cont.original_eval, num_vars, *rebuilt, ctx.bitwidth,
+                            kResidualGateProbeCount
+                        )
+                            .passed)
+                {
+                    return std::nullopt;
+                }
+                std::vector< uint32_t > used_idx;
+                auto collect_used = [&](auto &self, const Expr &n) -> void {
+                    if (n.kind == Expr::Kind::kVariable) {
+                        if (std::find(used_idx.begin(), used_idx.end(), n.var_index)
+                            == used_idx.end())
+                        {
+                            used_idx.push_back(n.var_index);
+                        }
+                        return;
+                    }
+                    for (const auto &ch : n.children) { self(self, *ch); }
+                };
+                collect_used(collect_used, *rebuilt);
+                std::sort(used_idx.begin(), used_idx.end());
+                std::vector< std::string > final_vars;
+                final_vars.reserve(used_idx.size());
+                std::vector< uint32_t > inv_map(cont.original_vars.size(), 0);
+                for (size_t k = 0; k < used_idx.size(); ++k) {
+                    inv_map[used_idx[k]] = static_cast< uint32_t >(k);
+                    final_vars.push_back(cont.original_vars[used_idx[k]]);
+                }
+                if (used_idx.size() < cont.original_vars.size()) {
+                    RemapVarIndices(*rebuilt, inv_map);
+                }
+                WorkItem cand_item;
+                cand_item.payload = CandidatePayload{
+                    .expr                              = std::move(rebuilt),
+                    .real_vars                         = std::move(final_vars),
+                    .cost                              = rebuilt_cost.cost,
+                    .producing_pass                    = PassId::kLiftRepeatedSubexpressions,
+                    .needs_original_space_verification = false,
+                };
+                cand_item.features              = item.features;
+                cand_item.metadata              = item.metadata;
+                cand_item.metadata.verification = VerificationState::kVerified;
+                cand_item.metadata.sig_vector   = cont.source_sig;
+                cand_item.depth                 = item.depth;
+                cand_item.rewrite_gen           = item.rewrite_gen;
+                cand_item.attempted_mask        = item.attempted_mask;
+                cand_item.group_id              = cont.parent_group_id;
+                cand_item.history               = item.history;
+                return cand_item;
+            };
+
             if (!group.best.has_value()) {
+                if (cont.outer_expr != nullptr) {
+                    if (auto cand = try_simplify_repeated_bindings(
+                            *cont.outer_expr, group.baseline_cost
+                        ))
+                    {
+                        pr.decision = PassDecision::kSolvedCandidate;
+                        pr.next.push_back(std::move(*cand));
+                        return pr;
+                    }
+                }
+
                 ReasonDetail reason;
                 if (!group.technique_failures.empty()) {
                     reason = group.technique_failures.front();
@@ -749,6 +910,25 @@ namespace cobra {
                             cost_info = clean_cost;
                         }
                     }
+                }
+            }
+
+            // If the outer lifted solve merely shuffled/distributed the shell
+            // without strictly beating the original baseline (e.g. distributing
+            // `* 256` across `(r0 & M) + (r0 >> 32)`), try simplifying the
+            // repeated subexpression bindings `r0` themselves.
+            if (cont.outer_expr != nullptr
+                && group.baseline_cost.has_value()
+                && !IsBetter(cost_info.cost, *group.baseline_cost))
+            {
+                const Expr &shell =
+                    IsBetter(ComputeCost(*remapped).cost, ComputeCost(*cont.outer_expr).cost)
+                    ? *remapped
+                    : *cont.outer_expr;
+                if (auto cand = try_simplify_repeated_bindings(shell, group.baseline_cost)) {
+                    pr.decision = PassDecision::kSolvedCandidate;
+                    pr.next.push_back(std::move(*cand));
+                    return pr;
                 }
             }
 

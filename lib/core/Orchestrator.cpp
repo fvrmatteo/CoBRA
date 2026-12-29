@@ -1569,6 +1569,9 @@ namespace cobra {
                                 // Drop a mask that covers every demanded bit.
                                 if (next_dem == demanded) {
                                     changed = true;
+                                    if (cv != full) {
+                                        meaningful_prune = true;
+                                    }
                                     return other;
                                 }
                                 // Collapse nested constant masks `(x & c1) & c2`.
@@ -2032,10 +2035,52 @@ namespace cobra {
                             }
                             return nullptr;
                         };
+                        // When every demanded bit of a XOR constant is 1, `X ^ K == ~X`
+                        // on `demanded`. For `c - inner`, `~(c - inner) == inner + (~c)`
+                        // identically at all widths, eliminating both `kXor` and `kNeg`.
+                        auto try_fold_not_sub = [&](std::unique_ptr< Expr > &var_side,
+                                                    uint64_t k_val) -> std::unique_ptr< Expr > {
+                            if ((k_val & demanded) != demanded) { return nullptr; }
+                            if (var_side->kind == Expr::Kind::kAdd
+                                && var_side->children.size() == 2)
+                            {
+                                for (size_t s = 0; s < 2; ++s) {
+                                    if (var_side->children[s]->kind == Expr::Kind::kConstant
+                                        && var_side->children[1 - s]->kind == Expr::Kind::kNeg
+                                        && var_side->children[1 - s]->children.size() == 1)
+                                    {
+                                        const uint64_t c_val =
+                                            var_side->children[s]->constant_val & full;
+                                        const uint64_t nc = (~c_val) & full;
+                                        changed           = true;
+                                        meaningful_prune  = true;
+                                        auto inner =
+                                            std::move(var_side->children[1 - s]->children[0]);
+                                        return nc == 0
+                                            ? std::move(inner)
+                                            : Expr::Add(std::move(inner), Expr::Constant(nc));
+                                    }
+                                }
+                            }
+                            return nullptr;
+                        };
                         if (r->kind == Expr::Kind::kConstant) {
                             const uint64_t rv = r->constant_val & demanded;
                             if (auto folded = fold_xor_const(l, rv)) {
+                                if (folded->kind == Expr::Kind::kXor && folded->children.size() == 2
+                                    && folded->children[1]->kind == Expr::Kind::kConstant)
+                                {
+                                    if (auto ns = try_fold_not_sub(
+                                            folded->children[0], folded->children[1]->constant_val
+                                        ))
+                                    {
+                                        return ns;
+                                    }
+                                }
                                 return folded;
+                            }
+                            if (auto ns = try_fold_not_sub(l, rv)) {
+                                return ns;
                             }
                             if (rv != (r->constant_val & full)) {
                                 changed = true;
@@ -2044,7 +2089,20 @@ namespace cobra {
                         } else if (l->kind == Expr::Kind::kConstant) {
                             const uint64_t lv = l->constant_val & demanded;
                             if (auto folded = fold_xor_const(r, lv)) {
+                                if (folded->kind == Expr::Kind::kXor && folded->children.size() == 2
+                                    && folded->children[1]->kind == Expr::Kind::kConstant)
+                                {
+                                    if (auto ns = try_fold_not_sub(
+                                            folded->children[0], folded->children[1]->constant_val
+                                        ))
+                                    {
+                                        return ns;
+                                    }
+                                }
                                 return folded;
+                            }
+                            if (auto ns = try_fold_not_sub(r, lv)) {
+                                return ns;
                             }
                             if (lv != (l->constant_val & full)) {
                                 changed = true;
@@ -2280,33 +2338,84 @@ namespace cobra {
                 }
                 case Expr::Kind::kAdd: {
                     if (expr.children.size() == 2) {
-                        // If either operand has `tz` trailing zeros, no carry can escape
-                        // bits `0..tz-1`, so bits below `min(countr_zero(demanded), tz)`
-                        // are undemanded in both operands.
                         const uint32_t lo_dem = static_cast< uint32_t >(std::countr_zero(demanded));
-                        uint64_t add_dem      = carry_mask;
+                        uint64_t l_dem        = carry_mask;
+                        uint64_t r_dem        = carry_mask;
                         if (lo_dem > 0) {
                             const uint64_t l_nz = (~ExprKnownZero(*expr.children[0], bitwidth)) & full;
                             const uint64_t r_nz = (~ExprKnownZero(*expr.children[1], bitwidth)) & full;
+                            // Monotone carry-barrier drop: since `0 <= L <= l_nz` and
+                            // `0 <= R <= r_nz` bitwise, the carry-in to bit `b` of `L + R`
+                            // is bounded above by `((l_nz + r_nz) ^ l_nz ^ r_nz) >> b`.
+                            // If bit `b <= lo_dem` has zero max carry-in and one operand has
+                            // no live bits at or above `b`, that operand cannot affect
+                            // `demanded` and drops completely.
+                            const unsigned __int128 carry_into =
+                                (static_cast< unsigned __int128 >(l_nz)
+                                 + static_cast< unsigned __int128 >(r_nz))
+                                ^ static_cast< unsigned __int128 >(l_nz)
+                                ^ static_cast< unsigned __int128 >(r_nz);
+                            uint32_t barrier = 0;
+                            for (uint32_t b = lo_dem; b >= 1; --b) {
+                                if (((carry_into >> b) & 1U) == 0U) {
+                                    barrier = b;
+                                    break;
+                                }
+                            }
+                            if (barrier > 0) {
+                                const uint64_t hi_from_barrier = barrier >= bitwidth
+                                    ? 0ULL
+                                    : ((~Bitmask(barrier)) & full);
+                                if ((r_nz & hi_from_barrier) == 0) {
+                                    changed = true;
+                                    if (r_nz != 0
+                                        || expr.children[1]->kind != Expr::Kind::kConstant)
+                                    {
+                                        meaningful_prune = true;
+                                    }
+                                    return PruneUndemandedBits(
+                                        *expr.children[0], demanded, bitwidth, changed,
+                                        meaningful_prune, depth + 1
+                                    );
+                                }
+                                if ((l_nz & hi_from_barrier) == 0) {
+                                    changed = true;
+                                    if (l_nz != 0
+                                        || expr.children[0]->kind != Expr::Kind::kConstant)
+                                    {
+                                        meaningful_prune = true;
+                                    }
+                                    return PruneUndemandedBits(
+                                        *expr.children[1], demanded, bitwidth, changed,
+                                        meaningful_prune, depth + 1
+                                    );
+                                }
+                            }
+                            // Only strip low bits on ONE operand (using the OTHER operand's
+                            // guaranteed trailing zeros) so we never simultaneously drop
+                            // alignment masks on both sides and create a spurious carry.
                             const uint32_t l_tz = l_nz == 0 ? bitwidth
                                                             : static_cast< uint32_t >(std::countr_zero(l_nz));
                             const uint32_t r_tz = r_nz == 0 ? bitwidth
                                                             : static_cast< uint32_t >(std::countr_zero(r_nz));
-                            const uint32_t clear_lo = std::min(lo_dem, std::max(l_tz, r_tz));
-                            if (clear_lo > 0) {
-                                add_dem &= ~Bitmask(clear_lo);
+                            if (r_tz >= l_tz && r_tz > 0) {
+                                const uint32_t clear_lo = std::min(lo_dem, r_tz);
+                                l_dem &= ~Bitmask(clear_lo);
+                            } else if (l_tz > 0) {
+                                const uint32_t clear_lo = std::min(lo_dem, l_tz);
+                                r_dem &= ~Bitmask(clear_lo);
                             }
                         }
-                        auto l = PruneUndemandedBits(*expr.children[0], add_dem, bitwidth, changed, meaningful_prune, depth + 1);
-                        auto r = PruneUndemandedBits(*expr.children[1], add_dem, bitwidth, changed, meaningful_prune, depth + 1);
-                        if (is_zero_on(*l, add_dem)) {
+                        auto l = PruneUndemandedBits(*expr.children[0], l_dem, bitwidth, changed, meaningful_prune, depth + 1);
+                        auto r = PruneUndemandedBits(*expr.children[1], r_dem, bitwidth, changed, meaningful_prune, depth + 1);
+                        if (is_zero_on(*l, l_dem)) {
                             changed = true;
                             if (expr.children[0]->kind != Expr::Kind::kConstant) {
                                 meaningful_prune = true;
                             }
                             return r;
                         }
-                        if (is_zero_on(*r, add_dem)) {
+                        if (is_zero_on(*r, r_dem)) {
                             changed = true;
                             if (expr.children[1]->kind != Expr::Kind::kConstant) {
                                 meaningful_prune = true;
@@ -2650,6 +2759,11 @@ namespace cobra {
         constexpr uint8_t kMaxDemandedRecursionDepth = 2;
         constexpr size_t kMaxPreSimplifyNodes        = 1024;
 
+        std::optional< SimplifyOutcome > SolveShiftedOperand(
+            const std::vector< std::string > &vars, const Expr &expr, uint64_t mask,
+            const Options &opts
+        );
+
         std::optional< SimplifyOutcome > SolveUnderDemandedMask(
             const std::vector< std::string > &vars, const Expr &expr, uint64_t mask,
             const Options &opts
@@ -2860,6 +2974,82 @@ namespace cobra {
                 candidate = RevealHidden(*solved, num_vars, hidden);
                 real_vars = CompressToSupport(*candidate, vars);
             } else {
+                // If `expr` is an outer right-shift (optionally masked/XORed by
+                // constants) whose shifted operand itself contains a shift over
+                // arithmetic, peel the outer shift via `SolveShiftedOperand`
+                // BEFORE `LiftShifts` / `try_shift_identities()` can tear apart
+                // the inner shifts prematurely.
+                if (opts.read_shifted_operand) {
+                    const Expr *peek = &expr;
+                    while (peek->kind == Expr::Kind::kAnd && peek->children.size() == 2) {
+                        if (peek->children[0]->kind == Expr::Kind::kConstant) {
+                            peek = peek->children[1].get();
+                        } else if (peek->children[1]->kind == Expr::Kind::kConstant) {
+                            peek = peek->children[0].get();
+                        } else {
+                            break;
+                        }
+                    }
+                    if (peek->kind == Expr::Kind::kXor && peek->children.size() == 2) {
+                        if (peek->children[0]->kind == Expr::Kind::kConstant) {
+                            peek = peek->children[1].get();
+                        } else if (peek->children[1]->kind == Expr::Kind::kConstant) {
+                            peek = peek->children[0].get();
+                        }
+                    }
+                    if (peek->kind == Expr::Kind::kShr && peek->children.size() == 1
+                        && peek->constant_val > 0 && peek->constant_val < bitwidth
+                        && HasShiftOverArithmetic(*peek->children[0]))
+                    {
+                        if (auto peeled = SolveShiftedOperand(vars, expr, mask, opts)) {
+                            return peeled;
+                        }
+                    }
+                }
+
+                // Peel an outer constant XOR (`inner ^ C`) before shift-lifting so
+                // `inner` stays rooted at its additive sum (avoiding putting the entire
+                // lifted sum underneath `^` where arithmetic-atom lifting would treat it
+                // as a single opaque atom).
+                if (expr.kind == Expr::Kind::kXor && expr.children.size() == 2) {
+                    const Expr *inner_e = nullptr;
+                    uint64_t xor_c      = 0;
+                    if (expr.children[1]->kind == Expr::Kind::kConstant) {
+                        inner_e = expr.children[0].get();
+                        xor_c   = expr.children[1]->constant_val & Bitmask(bitwidth);
+                    } else if (expr.children[0]->kind == Expr::Kind::kConstant) {
+                        inner_e = expr.children[1].get();
+                        xor_c   = expr.children[0]->constant_val & Bitmask(bitwidth);
+                    }
+                    if (inner_e != nullptr && HasShiftOverArithmetic(*inner_e)) {
+                        if (auto inner_res = SolveUnderDemandedMask(vars, *inner_e, mask, opts);
+                            inner_res.has_value()
+                            && inner_res->kind == SimplifyOutcome::Kind::kSimplified
+                            && inner_res->expr != nullptr)
+                        {
+                            auto reapplied = Expr::BitwiseXor(
+                                std::move(inner_res->expr), Expr::Constant(xor_c & mask)
+                            );
+                            bool pruned_x     = false;
+                            bool meaningful_x = false;
+                            if (auto px = PruneUndemandedBits(
+                                    *reapplied, mask, bitwidth, pruned_x, meaningful_x
+                                );
+                                pruned_x && px != nullptr)
+                            {
+                                reapplied = std::move(px);
+                            }
+                            if (auto ok = VerifiedOnMask(
+                                    vars, expr, std::move(reapplied),
+                                    std::move(inner_res->real_vars), mask, bitwidth
+                                ))
+                            {
+                                return ok;
+                            }
+                        }
+                    }
+                }
+
                 auto lifted = LiftShifts(expr, bitwidth);
                 if (!lifted.has_value() || width + lifted->shift > bitwidth) {
                     // `LiftShifts` declines when a shift over arithmetic sits under
@@ -2888,6 +3078,7 @@ namespace cobra {
                 Options inner       = opts;
                 inner.demanded_mask = Bitmask(width + lifted->shift);
                 inner.evaluator     = Evaluator{};
+                inner.skip_prune    = false;
                 auto sig            = EvaluateBooleanSignature(
                     *scaled, static_cast< uint32_t >(extended.size()), bitwidth
                 );
@@ -2909,6 +3100,18 @@ namespace cobra {
                     DivideByPowerOfTwo(*solved, lifted->shift, bitwidth, width + lifted->shift);
                 if (!quotient) { return try_shift_identities(); }
                 candidate = RevealHidden(*quotient, num_vars, hidden);
+                {
+                    bool pruned_q     = false;
+                    bool meaningful_q = false;
+                    if (auto pq = PruneUndemandedBits(
+                            *candidate, mask, bitwidth, pruned_q, meaningful_q
+                        );
+                        pruned_q && pq != nullptr
+                        && ExprNodeCount(*pq) < ExprNodeCount(*candidate))
+                    {
+                        candidate = std::move(pq);
+                    }
+                }
                 real_vars = CompressToSupport(*candidate, vars);
                 // When shift-lifting eliminated all right-shifts, one bounded
                 // narrowing polish at `width` can collapse residual masked sums
@@ -2973,6 +3176,7 @@ namespace cobra {
             }
             const Expr *cur     = &expr;
             uint64_t and_mask   = Bitmask(bitwidth);
+            uint64_t xor_const  = 0;
             bool has_outer_mask = false;
             while (cur->kind == Expr::Kind::kAnd && cur->children.size() == 2) {
                 bool peeled = false;
@@ -2989,6 +3193,15 @@ namespace cobra {
                     break;
                 }
             }
+            if (cur->kind == Expr::Kind::kXor && cur->children.size() == 2) {
+                if (cur->children[1]->kind == Expr::Kind::kConstant) {
+                    xor_const = cur->children[1]->constant_val & Bitmask(bitwidth);
+                    cur       = cur->children[0].get();
+                } else if (cur->children[0]->kind == Expr::Kind::kConstant) {
+                    xor_const = cur->children[0]->constant_val & Bitmask(bitwidth);
+                    cur       = cur->children[1].get();
+                }
+            }
             const Expr *shr_node =
                 (cur->kind == Expr::Kind::kShr && cur->children.size() == 1) ? cur : nullptr;
             if (shr_node == nullptr || shr_node->constant_val == 0
@@ -2997,6 +3210,7 @@ namespace cobra {
                 return std::nullopt;
             }
             const uint64_t eff_mask = mask & and_mask;
+            xor_const              &= eff_mask;
             if (eff_mask == 0) {
                 return VerifiedOnMask(
                     vars, expr, Expr::Constant(0), {}, mask, bitwidth
@@ -3005,7 +3219,7 @@ namespace cobra {
             const uint64_t operand_mask = (eff_mask << shr_node->constant_val) & Bitmask(bitwidth);
             if (operand_mask == 0) {
                 return VerifiedOnMask(
-                    vars, expr, Expr::Constant(0), {}, mask, bitwidth
+                    vars, expr, Expr::Constant(xor_const), {}, mask, bitwidth
                 );
             }
             const Expr &operand = *shr_node->children[0];
@@ -3021,7 +3235,33 @@ namespace cobra {
             {
                 return std::nullopt;
             }
-            auto shifted = Expr::LogicalShr(std::move(result->expr), shr_node->constant_val);
+            auto solved_inner = std::move(result->expr);
+            uint64_t rem_xor  = xor_const;
+            if (rem_xor != 0) {
+                const uint32_t k      = static_cast< uint32_t >(shr_node->constant_val);
+                const uint64_t hi_xor = (k < bitwidth) ? (rem_xor >> (bitwidth - k)) : rem_xor;
+                if (hi_xor == 0) {
+                    auto folded_in = Expr::BitwiseXor(
+                        CloneExpr(*solved_inner),
+                        Expr::Constant((rem_xor << k) & Bitmask(bitwidth))
+                    );
+                    bool pruned_x     = false;
+                    bool meaningful_x = false;
+                    if (auto px = PruneUndemandedBits(
+                            *folded_in, operand_mask, bitwidth, pruned_x, meaningful_x
+                        );
+                        pruned_x && px != nullptr
+                        && ExprNodeCount(*px) <= ExprNodeCount(*solved_inner))
+                    {
+                        solved_inner = std::move(px);
+                        rem_xor      = 0;
+                    }
+                }
+            }
+            auto shifted = Expr::LogicalShr(std::move(solved_inner), shr_node->constant_val);
+            if (rem_xor != 0) {
+                shifted = Expr::BitwiseXor(std::move(shifted), Expr::Constant(rem_xor));
+            }
             if (has_outer_mask && (mask & ~and_mask) != 0) {
                 shifted = Expr::BitwiseAnd(std::move(shifted), Expr::Constant(and_mask));
             }

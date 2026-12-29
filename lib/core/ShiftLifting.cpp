@@ -109,8 +109,25 @@ namespace cobra {
                 parity = parity ? Expr::BitwiseXor(std::move(parity), std::move(piece))
                                 : std::move(piece);
             };
+            auto is_provably_even = [](const Expr &n) -> bool {
+                if (n.kind == Expr::Kind::kAnd && n.children.size() == 2) {
+                    if (n.children[0]->kind == Expr::Kind::kConstant
+                        && (n.children[0]->constant_val & 1ULL) == 0)
+                    {
+                        return true;
+                    }
+                    if (n.children[1]->kind == Expr::Kind::kConstant
+                        && (n.children[1]->constant_val & 1ULL) == 0)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            };
             for (const auto &term : terms) {
-                if ((term.coeff & 1) != 0) { fold(CloneExpr(*term.expr)); }
+                if ((term.coeff & 1) != 0 && !is_provably_even(*term.expr)) {
+                    fold(CloneExpr(*term.expr));
+                }
             }
             if ((constant & 1) != 0) { fold(Expr::Constant(1)); }
             if (!parity) { return Expr::Constant(0); }
@@ -128,8 +145,11 @@ namespace cobra {
 
         // `2^shift * expr` with every shift by `shift` or less turned into a
         // sum, or null. A shift by more stays the atom it is, and so does one
-        // under a bitwise operator, which scaling does not distribute into.
-        std::unique_ptr< Expr > Lift(const Expr &expr, uint32_t shift, uint32_t bitwidth) {
+        // under a bitwise operator with a non-constant sibling, which scaling
+        // does not distribute into.
+        std::unique_ptr< Expr > Lift(
+            const Expr &expr, uint32_t shift, uint32_t bitwidth, bool under_bitwise = false
+        ) {
             if (!HasShiftWithin(expr, shift)) { return Scale(CloneExpr(expr), shift, bitwidth); }
 
             switch (expr.kind) {
@@ -185,7 +205,12 @@ namespace cobra {
                     if (HasShiftOverArithmetic(operand) || HasShiftWithin(operand, shift)) {
                         return nullptr;
                     }
-                    if (IsBitwiseAtom(operand)) {
+                    // Under a bitwise operator, `2^t * (L >>u t) == L & ~Bitmask(t)`
+                    // identically for all `L` (arithmetic or bitwise) and preserves `L`
+                    // directly as a shared arithmetic atom for downstream lifting.
+                    if (IsBitwiseAtom(operand)
+                        || (under_bitwise && amount == shift && amount < bitwidth))
+                    {
                         const uint64_t keep_mask =
                             (~Bitmask(static_cast< uint32_t >(amount))) & Bitmask(bitwidth);
                         auto masked =
@@ -239,14 +264,17 @@ namespace cobra {
                 case Expr::Kind::kXor: {
                     // Power-of-two scaling (`* 2^shift`, i.e. `<< shift`) distributes
                     // over bitwise AND, OR, and XOR (`2^s * (L op R) == (2^s * L) op (2^s * R)`).
-                    // Keep shifts-over-arithmetic under bitwise ops declined (handled by
-                    // `RewriteShiftIdentities`), and distribute atom-shift expressions
-                    // (e.g. `(x >> s) ^ C` or `(x >> s) | C`) when both lifted children
-                    // remain pure shift-free bitwise atoms.
-                    if (HasShiftOverArithmetic(expr)) { return nullptr; }
-                    auto lhs = Lift(*expr.children[0], shift, bitwidth);
-                    auto rhs = Lift(*expr.children[1], shift, bitwidth);
-                    if (lhs && rhs && IsBitwiseAtom(*lhs) && IsBitwiseAtom(*rhs)) {
+                    // Decline when a shift-over-arithmetic is paired with a non-constant
+                    // sibling (handled by `RewriteShiftIdentities`), but allow distributing
+                    // when the sibling is a constant (e.g. `((a - b) >> 1) ^ C`).
+                    const bool has_const_child = IsConstantSubtree(*expr.children[0])
+                        || IsConstantSubtree(*expr.children[1]);
+                    if (HasShiftOverArithmetic(expr) && !has_const_child) { return nullptr; }
+                    auto lhs = Lift(*expr.children[0], shift, bitwidth, /*under_bitwise=*/true);
+                    auto rhs = Lift(*expr.children[1], shift, bitwidth, /*under_bitwise=*/true);
+                    if (lhs && rhs
+                        && (has_const_child || (IsBitwiseAtom(*lhs) && IsBitwiseAtom(*rhs))))
+                    {
                         if (expr.kind == Expr::Kind::kAnd) {
                             return Expr::BitwiseAnd(std::move(lhs), std::move(rhs));
                         }
@@ -255,6 +283,7 @@ namespace cobra {
                         }
                         return Expr::BitwiseXor(std::move(lhs), std::move(rhs));
                     }
+                    if (HasShiftOverArithmetic(expr)) { return nullptr; }
                     return Scale(CloneExpr(expr), shift, bitwidth);
                 }
                 default:
@@ -1255,6 +1284,176 @@ namespace cobra {
                         terms[j].expr.reset();
                         local_changed = true;
                         break;
+                    }
+                }
+
+                // 2e. Exact complementary logical right-shift identities (universal for
+                //     all `u`, all `1 <= k < W`, exact at all `W` bits):
+                //       (i)  `lshr(u, k) + lshr(~u, k) == Bitmask(W - k)` (zero carries)
+                //       (ii) `C - lshr(v, k) == lshr(~v, k) + (C - Bitmask(W - k))`
+                //            when the folded constant vanishes on `carry_demand` or `~v`
+                //            strictly simplifies `v` (e.g. `v = ~u` or `v = c - x`).
+                auto are_bitwise_complements = [&](const Expr &a, const Expr &b) -> bool {
+                    if (IsBitwiseNotOf(a, b, bitwidth) || IsBitwiseNotOf(b, a, bitwidth)) {
+                        return true;
+                    }
+                    std::vector< LinearTerm > lin;
+                    uint64_t c_sum = 0;
+                    CollectLinearTerms(a, 1, bitwidth, lin, c_sum);
+                    CollectLinearTerms(b, 1, bitwidth, lin, c_sum);
+                    if (c_sum != full) { return false; }
+                    std::vector< bool > used(lin.size(), false);
+                    for (size_t li = 0; li < lin.size(); ++li) {
+                        if (used[li]) { continue; }
+                        uint64_t coeff_sum = lin[li].coeff;
+                        used[li]           = true;
+                        for (size_t lj = li + 1; lj < lin.size(); ++lj) {
+                            if (!used[lj] && ExprStructurallyEqual(*lin[li].expr, *lin[lj].expr)) {
+                                coeff_sum = ModAdd(coeff_sum, lin[lj].coeff, bitwidth);
+                                used[lj]  = true;
+                            }
+                        }
+                        if (coeff_sum != 0) { return false; }
+                    }
+                    return true;
+                };
+                auto try_simpler_complement = [&](const Expr &v) -> std::unique_ptr< Expr > {
+                    if (v.kind == Expr::Kind::kNot && v.children.size() == 1) {
+                        return CloneExpr(*v.children[0]);
+                    }
+                    std::vector< LinearTerm > lin;
+                    uint64_t c_val = 0;
+                    CollectLinearTerms(v, 1, bitwidth, lin, c_val);
+                    if (lin.empty()) { return nullptr; }
+                    // Group like terms and check if negating `v` strictly reduces
+                    // negative-unit coefficients (e.g. `2 - x -> x - 3`).
+                    struct GroupedTerm
+                    {
+                        uint64_t coeff;
+                        const Expr *expr;
+                    };
+                    std::vector< GroupedTerm > grouped;
+                    for (const auto &lt : lin) {
+                        bool found = false;
+                        for (auto &g : grouped) {
+                            if (ExprStructurallyEqual(*g.expr, *lt.expr)) {
+                                g.coeff = ModAdd(g.coeff, lt.coeff, bitwidth);
+                                found   = true;
+                                break;
+                            }
+                        }
+                        if (!found) { grouped.push_back({ lt.coeff, lt.expr }); }
+                    }
+                    size_t pos_unit = 0;
+                    size_t neg_unit = 0;
+                    for (const auto &g : grouped) {
+                        if (g.coeff == 1) { ++pos_unit; }
+                        if (g.coeff == full) { ++neg_unit; }
+                    }
+                    if (neg_unit == 0 || neg_unit <= pos_unit) { return nullptr; }
+                    std::unique_ptr< Expr > acc;
+                    for (const auto &g : grouped) {
+                        const uint64_t nc = ModNeg(g.coeff, bitwidth);
+                        if (nc == 0) { continue; }
+                        std::unique_ptr< Expr > piece;
+                        if (nc == 1) {
+                            piece = CloneExpr(*g.expr);
+                        } else if (nc == full) {
+                            piece = Expr::Negate(CloneExpr(*g.expr));
+                        } else {
+                            piece = Expr::Mul(Expr::Constant(nc), CloneExpr(*g.expr));
+                        }
+                        acc = acc ? Expr::Add(std::move(acc), std::move(piece)) : std::move(piece);
+                    }
+                    const uint64_t nc_const = (~c_val) & full;
+                    if (nc_const != 0 || !acc) {
+                        acc = acc ? Expr::Add(std::move(acc), Expr::Constant(nc_const))
+                                  : Expr::Constant(nc_const);
+                    }
+                    return acc;
+                };
+
+                // 2e-i: Direct complementary shift pair `±(lshr(u, k) + lshr(~u, k))`.
+                for (size_t i = 0; !rcr1_only && i < terms.size(); ++i) {
+                    if (!terms[i].expr || terms[i].expr->kind != Expr::Kind::kShr
+                        || terms[i].expr->children.size() != 1
+                        || terms[i].expr->constant_val == 0
+                        || terms[i].expr->constant_val >= bitwidth)
+                    {
+                        continue;
+                    }
+                    const uint64_t k = terms[i].expr->constant_val;
+                    const Expr &u    = *terms[i].expr->children[0];
+                    if (SmallNodeCount(u, 64) > 64) { continue; }
+                    for (size_t j = i + 1; j < terms.size(); ++j) {
+                        if (!terms[j].expr || terms[j].neg != terms[i].neg
+                            || terms[j].expr->kind != Expr::Kind::kShr
+                            || terms[j].expr->constant_val != k
+                            || terms[j].expr->children.size() != 1)
+                        {
+                            continue;
+                        }
+                        const Expr &v = *terms[j].expr->children[0];
+                        if (SmallNodeCount(v, 64) <= 64 && are_bitwise_complements(u, v)) {
+                            const uint64_t sum_mask = Bitmask(bitwidth - static_cast< uint32_t >(k));
+                            terms[i].expr           = Expr::Constant(sum_mask);
+                            terms[j].expr.reset();
+                            local_changed    = true;
+                            strictly_reduced = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 2e-ii: Fold `C - lshr(v, k)` -> `lshr(~v, k) + (C - Bitmask(W - k))`.
+                if (!rcr1_only) {
+                    uint64_t const_sum = 0;
+                    bool has_const     = false;
+                    for (const auto &t : terms) {
+                        if (t.expr && IsConstantSubtree(*t.expr)) {
+                            const uint64_t cv = EvalConstantExpr(*t.expr, bitwidth) & full;
+                            const_sum = t.neg ? ModSub(const_sum, cv, bitwidth)
+                                              : ModAdd(const_sum, cv, bitwidth);
+                            has_const = true;
+                        }
+                    }
+                    if (has_const) {
+                        for (size_t i = 0; i < terms.size(); ++i) {
+                            if (!terms[i].expr || !terms[i].neg
+                                || terms[i].expr->kind != Expr::Kind::kShr
+                                || terms[i].expr->children.size() != 1
+                                || terms[i].expr->constant_val == 0
+                                || terms[i].expr->constant_val >= bitwidth)
+                            {
+                                continue;
+                            }
+                            const uint64_t k        = terms[i].expr->constant_val;
+                            const uint64_t shift_m  = Bitmask(bitwidth - static_cast< uint32_t >(k));
+                            const uint64_t new_c    = ModSub(const_sum, shift_m, bitwidth);
+                            const bool const_drops  = (new_c & carry_demand) == 0;
+                            const Expr &v           = *terms[i].expr->children[0];
+                            auto simpler_comp       = SmallNodeCount(v, 64) <= 64
+                                ? try_simpler_complement(v)
+                                : nullptr;
+                            if (!const_drops && !simpler_comp) { continue; }
+                            auto comp_v = simpler_comp
+                                ? std::move(simpler_comp)
+                                : Expr::BitwiseNot(CloneExpr(v));
+                            // Clear existing constant terms and insert `new_c` if needed.
+                            for (auto &t : terms) {
+                                if (t.expr && IsConstantSubtree(*t.expr)) { t.expr.reset(); }
+                            }
+                            terms[i].expr = Expr::LogicalShr(std::move(comp_v), k);
+                            terms[i].neg  = false;
+                            if (!const_drops) {
+                                terms.push_back(
+                                    SignedTerm{ .neg = false, .expr = Expr::Constant(new_c) }
+                                );
+                            }
+                            local_changed    = true;
+                            strictly_reduced = true;
+                            break;
+                        }
                     }
                 }
 

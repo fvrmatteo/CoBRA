@@ -336,6 +336,101 @@ namespace cobra {
         // Build outer expression by replacing atoms with virtual vars.
         auto outer_expr = ReplaceAtomsWithVirtual(*ast.expr, false, atoms);
 
+        // When a lifted atom is an invertible unit-coefficient affine form
+        // `v = offset ± base` (e.g. `v = 455 - (sp & -16)`), substituting remaining
+        // linear-position occurrences of `base` in `outer_expr` with `±(v - offset)`
+        // can eliminate original variables from the outer solve (shrinking the
+        // lifted truth table without introducing arithmetic under bitwise ops).
+        if (atoms.size() == 1) {
+            struct UnitAffine
+            {
+                const Expr *base = nullptr;
+                bool neg         = false;
+                uint64_t offset  = 0;
+            };
+            const uint64_t full = Bitmask(ctx.bitwidth);
+            auto match_unit_affine = [&](const Expr &e) -> std::optional< UnitAffine > {
+                if (e.kind == Expr::Kind::kNeg && e.children.size() == 1
+                    && HasVarDep(*e.children[0]))
+                {
+                    return UnitAffine{ e.children[0].get(), true, 0 };
+                }
+                if (e.kind == Expr::Kind::kAdd && e.children.size() == 2) {
+                    for (size_t s = 0; s < 2; ++s) {
+                        if (e.children[s]->kind == Expr::Kind::kConstant) {
+                            const uint64_t k = e.children[s]->constant_val & full;
+                            const Expr &o    = *e.children[1 - s];
+                            if (o.kind == Expr::Kind::kNeg && o.children.size() == 1
+                                && HasVarDep(*o.children[0]))
+                            {
+                                return UnitAffine{ o.children[0].get(), true, k };
+                            }
+                            if (HasVarDep(o)) {
+                                return UnitAffine{ &o, false, k };
+                            }
+                        }
+                    }
+                }
+                return std::nullopt;
+            };
+            if (auto aff = match_unit_affine(*atoms[0].subtree)) {
+                const uint32_t vi = atoms[0].virtual_index;
+                auto make_inv = [&]() -> std::unique_ptr< Expr > {
+                    if (aff->neg) {
+                        return aff->offset == 0
+                            ? Expr::Negate(Expr::Variable(vi))
+                            : Expr::Add(
+                                  Expr::Constant(aff->offset), Expr::Negate(Expr::Variable(vi))
+                              );
+                    }
+                    const uint64_t neg_off = (0ULL - aff->offset) & full;
+                    return neg_off == 0
+                        ? Expr::Variable(vi)
+                        : Expr::Add(Expr::Variable(vi), Expr::Constant(neg_off));
+                };
+                bool sub_any = false;
+                auto replace_in_linear = [&](auto &self, const Expr &n) -> std::unique_ptr< Expr > {
+                    if (ExprStructurallyEqual(n, *aff->base)) {
+                        sub_any = true;
+                        return make_inv();
+                    }
+                    if (n.kind == Expr::Kind::kAdd || n.kind == Expr::Kind::kNeg) {
+                        auto copy = CloneNode(n);
+                        for (const auto &ch : n.children) {
+                            copy->children.push_back(self(self, *ch));
+                        }
+                        return copy;
+                    }
+                    if (n.kind == Expr::Kind::kMul && n.children.size() == 2
+                        && (n.children[0]->kind == Expr::Kind::kConstant
+                            || n.children[1]->kind == Expr::Kind::kConstant))
+                    {
+                        auto copy = CloneNode(n);
+                        for (const auto &ch : n.children) {
+                            copy->children.push_back(self(self, *ch));
+                        }
+                        return copy;
+                    }
+                    return CloneExpr(n);
+                };
+                auto rewritten = replace_in_linear(replace_in_linear, *outer_expr);
+                if (sub_any) {
+                    auto count_orig_vars = [&](const Expr &e) -> size_t {
+                        std::vector< uint32_t > sup;
+                        CollectVarSupport(e, sup);
+                        size_t cnt = 0;
+                        for (uint32_t idx : sup) {
+                            if (idx < original_var_count) { ++cnt; }
+                        }
+                        return cnt;
+                    };
+                    if (count_orig_vars(*rewritten) < count_orig_vars(*outer_expr)) {
+                        outer_expr = std::move(rewritten);
+                    }
+                }
+            }
+        }
+
         // Build extended variable list: original vars + virtual vars.
         std::vector< std::string > outer_vars = vars;
         auto virtual_names = AllocateFreshVirtualNames(vars, "v", atoms.size());

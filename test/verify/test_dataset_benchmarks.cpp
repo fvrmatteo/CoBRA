@@ -383,15 +383,18 @@ TEST(GAMBADataset, QSynthEA) {
     // binary bitwise operators (without hiding bodies under unary `~`),
     // LowerNotOverArith handles `~` over any arithmetic-rooted child, and
     // ResolveLiftedSubstitute runs post-substitution semilinear cleanup.
-    EXPECT_EQ(stats.simplified, 489);
-    EXPECT_EQ(stats.unsupported, 11);
+    // Then +2 once RunLiftArithmeticAtoms substitutes unit-affine atoms in linear
+    // positions and ResolveLiftedSubstitute simplifies repeated bindings when the
+    // outer lifted shell does not beat the baseline.
+    EXPECT_EQ(stats.simplified, 491);
+    EXPECT_EQ(stats.unsupported, 9);
     EXPECT_EQ(stats.failed_simplify, 0);
 
     // Every unsupported result carries a structured reason code.
     EXPECT_EQ(stats.has_structured_reason, stats.unsupported);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kVerifyFailed], 3);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kVerifyFailed], 2);
     EXPECT_EQ(stats.by_category[ReasonCategory::kGuardFailed], 0);
-    EXPECT_EQ(stats.by_category[ReasonCategory::kSearchExhausted], 8);
+    EXPECT_EQ(stats.by_category[ReasonCategory::kSearchExhausted], 7);
 
     // Decomposition cause frames propagated into cause_chain.
     // MixedRewrite unsupported outcomes should carry delegated
