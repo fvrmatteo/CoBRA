@@ -917,17 +917,36 @@ namespace cobra {
             // without strictly beating the original baseline (e.g. distributing
             // `* 256` across `(r0 & M) + (r0 >> 32)`), try simplifying the
             // repeated subexpression bindings `r0` themselves.
-            if (cont.outer_expr != nullptr
-                && group.baseline_cost.has_value()
+            const bool outer_improved = cont.outer_expr == nullptr
+                || IsBetter(ComputeCost(*remapped).cost, ComputeCost(*cont.outer_expr).cost);
+            const bool no_input_improvement = ctx.input_cost.has_value()
+                && !IsBetter(cost_info.cost, *ctx.input_cost);
+            if (group.baseline_cost.has_value()
                 && !IsBetter(cost_info.cost, *group.baseline_cost))
             {
-                const Expr &shell =
-                    IsBetter(ComputeCost(*remapped).cost, ComputeCost(*cont.outer_expr).cost)
-                    ? *remapped
-                    : *cont.outer_expr;
-                if (auto cand = try_simplify_repeated_bindings(shell, group.baseline_cost)) {
-                    pr.decision = PassDecision::kSolvedCandidate;
-                    pr.next.push_back(std::move(*cand));
+                if (cont.outer_expr != nullptr) {
+                    const Expr &shell = outer_improved ? *remapped : *cont.outer_expr;
+                    if (auto cand = try_simplify_repeated_bindings(shell, group.baseline_cost)) {
+                        pr.decision = PassDecision::kSolvedCandidate;
+                        pr.next.push_back(std::move(*cand));
+                        return pr;
+                    }
+                }
+                // Pure no-op lift/substitute round-trip: neither the lifted outer
+                // shell nor the substituted result improved on its baseline (nor
+                // did earlier pattern pre-simplification reduce the raw input).
+                // Reject instead of emitting an unchanged candidate that blocks
+                // outer-pass fallbacks (free-leaf reading, comparison probes).
+                if (!outer_improved && no_input_improvement) {
+                    release_parent();
+                    pr.decision = pr.next.empty() ? PassDecision::kBlocked : PassDecision::kAdvance;
+                    pr.reason   = ReasonDetail{
+                        .top = {
+                            .code    = { ReasonCategory::kGuardFailed,
+                                         ReasonDomain::kOrchestrator },
+                            .message = "Lifted substitute did not improve outer or baseline cost",
+                        },
+                    };
                     return pr;
                 }
             }

@@ -2712,6 +2712,17 @@ namespace cobra {
                                             *expr.children[1 - side], 1, bitwidth, changed,
                                             meaningful_prune, depth + 1
                                         );
+                                        // `cmp.eq(b, 0/1)` always has bits `1..bw-1` equal to 0.
+                                        // Pruning `b` under `demanded == 1` may drop an outer `& 1`
+                                        // mask, so re-mask when any bit above bit 0 is demanded.
+                                        const uint64_t hi_dem = demanded & ~uint64_t{ 1 };
+                                        if (hi_dem != 0
+                                            && (ExprKnownZero(*pruned_other, bitwidth) & hi_dem) != hi_dem)
+                                        {
+                                            pruned_other = Expr::BitwiseAnd(
+                                                std::move(pruned_other), Expr::Constant(1)
+                                            );
+                                        }
                                         changed          = true;
                                         meaningful_prune = true;
                                         return cv == 1
@@ -3828,6 +3839,7 @@ namespace cobra {
         const std::optional< ExprCost > input_cost = input_expr
             ? std::optional< ExprCost >(ComputeCost(*input_expr).cost)
             : std::nullopt;
+        context.input_cost = input_cost;
 
         // Seeding
         if (input_expr == nullptr) {

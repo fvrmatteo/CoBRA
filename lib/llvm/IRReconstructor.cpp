@@ -487,15 +487,43 @@ namespace cobra {
                     }
                     uint32_t bit        = static_cast< uint32_t >(std::countr_zero(kept));
                     const Expr *source  = expr.children[1 - side].get();
+                    bool flipped        = false;
+                    // Peel bitwise complement / constant XOR around the extracted bit
+                    // (e.g. `((x >> 30) ^ -1) & 1` -> bit 30 of `x`, inverted).
+                    for (;;) {
+                        if (source->kind == Expr::Kind::kNot && source->children.size() == 1) {
+                            flipped = !flipped;
+                            source  = source->children[0].get();
+                        } else if (source->kind == Expr::Kind::kXor && source->children.size() == 2) {
+                            if (source->children[0]->kind == Expr::Kind::kConstant) {
+                                if (((source->children[0]->constant_val & mask) & kept) != 0) {
+                                    flipped = !flipped;
+                                }
+                                source = source->children[1].get();
+                            } else if (source->children[1]->kind == Expr::Kind::kConstant) {
+                                if (((source->children[1]->constant_val & mask) & kept) != 0) {
+                                    flipped = !flipped;
+                                }
+                                source = source->children[0].get();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
                     if (source->kind == Expr::Kind::kShr && source->children.size() == 1
                         && source->constant_val < bitwidth && bit + source->constant_val < bitwidth)
                     {
                         bit += static_cast< uint32_t >(source->constant_val);
                         source = source->children[0].get();
                     }
-                    return expr.kind == Expr::Kind::kAnd
-                        ? TwoValued{ source, bit, 0, kept }
-                        : TwoValued{ source, bit, c, mask };
+                    uint64_t low  = expr.kind == Expr::Kind::kAnd ? 0 : c;
+                    uint64_t high = expr.kind == Expr::Kind::kAnd ? kept : mask;
+                    if (flipped) {
+                        std::swap(low, high);
+                    }
+                    return TwoValued{ source, bit, low, high };
                 }
             }
             return std::nullopt;

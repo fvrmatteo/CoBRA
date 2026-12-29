@@ -3405,12 +3405,24 @@ namespace cobra {
                     best    = live_affine;
                     verdict = SolveVerdict::kSolved;
                 }
-                if (cmp_probe != nullptr
-                    && (best == nullptr
-                        || IsBetter(ComputeCost(*cmp_probe->expr).cost, ComputeCost(*best->expr).cost)))
-                {
-                    best    = cmp_probe;
-                    verdict = SolveVerdict::kSolved;
+                if (cmp_probe != nullptr) {
+                    ExprCost cmp_cost = ComputeCost(*cmp_probe->expr).cost;
+                    // When `two_valued_selects` is enabled, `ProposeComparisonRewrite`'s
+                    // `B ^ ((A ^ B) & -cmp)` wrapper lowers directly to a single `select`
+                    // instruction rather than 4 arithmetic/bitwise ops.
+                    if (options.two_valued_selects
+                        && cmp_probe->expr->kind == Expr::Kind::kXor
+                        && cmp_probe->expr->children.size() == 2
+                        && cmp_probe->expr->children[0]->kind == Expr::Kind::kConstant
+                        && cmp_probe->expr->children[1]->kind == Expr::Kind::kAnd
+                        && cmp_cost.weighted_size > 6)
+                    {
+                        cmp_cost.weighted_size -= 6;
+                    }
+                    if (best == nullptr || IsBetter(cmp_cost, ComputeCost(*best->expr).cost)) {
+                        best    = cmp_probe;
+                        verdict = SolveVerdict::kSolved;
+                    }
                 }
                 return best;
             };
@@ -7809,6 +7821,10 @@ namespace cobra {
                             | ConsumerBit(CandidateConsumer::kCompared))) == 0;
         };
 
+        const auto pass_deadline = options_.max_pass_ms > 0
+            ? std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.max_pass_ms)
+            : std::chrono::steady_clock::time_point::max();
+
         // Every queued candidate's key, parallel to `candidates`, and the
         // candidates handed to the workers as they are queued (`Speculation`).
         auto &speculation    = Speculation::Instance();
@@ -7823,9 +7839,11 @@ namespace cobra {
                     root_keys.push_back(keys.back());
                 }
             }
+            const bool past_pass_deadline =
+                options_.max_pass_ms > 0 && std::chrono::steady_clock::now() >= pass_deadline;
             const bool tier_b_non_full = options_.prioritize_tier_a_recuts && queued.node_limit != 0
                 && queued.root != nullptr && !is_tier_a_consumers(ConsumerMask(queued.root));
-            if (speculation.Enabled() && !tier_b_non_full
+            if (speculation.Enabled() && !past_pass_deadline && !tier_b_non_full
                 && (queued.node_limit == 0 || queued.boundary_cut || IsSharedCutLimit(queued.node_limit)
                     || IsDominatingCutLimit(queued.node_limit))
                 && queued.expr != nullptr && queued.root != nullptr && !queued.root->use_empty()
@@ -7889,6 +7907,12 @@ namespace cobra {
         std::vector< DeferredSharedCandidate > deferred_shared;
         llvm::SmallDenseSet< std::pair< const llvm::Instruction *, uint32_t >, 16 >
             deadlock_approved_roots;
+        // Full-root rewrites that emit multiple instructions over a tree with
+        // shared internal values defer once to test whether a shared-value cut
+        // achieves strictly higher net instruction savings (e.g. reusing an
+        // existing shared operand in 0 instructions instead of rebuilding it).
+        llvm::SmallPtrSet< const llvm::Instruction *, 16 > shared_cut_checked;
+        llvm::DenseMap< const llvm::Instruction *, int64_t > shared_cut_min_savings;
 
         // `propagate_constant_roots`: the replaced values a constant now stands
         // for - roots rewritten to one, and the readers folded after them - and
@@ -7949,6 +7973,12 @@ namespace cobra {
                     speculation.Withdraw(keys[index], stats);
                 }
             };
+
+            if (options_.max_pass_ms > 0 && std::chrono::steady_clock::now() >= pass_deadline) {
+                left_for_later = true;
+                pass_by();
+                continue;
+            }
 
             if (origins[index] == CandidateOrigin::kRecollected) {
                 requeued_roots.erase(cand.root);
@@ -9453,6 +9483,18 @@ namespace cobra {
                         fits_budget = false;
                     }
                 }
+                if (fits_budget && IsSharedCutLimit(cand.node_limit)) {
+                    if (const auto cap_it = shared_cut_min_savings.find(cand.root);
+                        cap_it != shared_cut_min_savings.end())
+                    {
+                        const int64_t sc_savings =
+                            static_cast< int64_t >(by_tree ? cand.tree_size : live_dying.size())
+                            - static_cast< int64_t >(emitted.size());
+                        if (sc_savings <= cap_it->second) {
+                            fits_budget = false;
+                        }
+                    }
+                }
                 const bool emitted_select = llvm::any_of(emitted, [](const llvm::Instruction *inst) {
                     return llvm::isa< llvm::SelectInst >(inst);
                 });
@@ -9639,6 +9681,43 @@ namespace cobra {
             // target reader use is still live BEFORE paying for SMT verification or
             // inflating `stats.solved`.
             const bool for_readers = !cand.reader_uses.empty();
+            // When a full-root rewrite would emit >= 3 new instructions over a tree
+            // holding shared internal values, check rung-0 shared-value cut first so
+            // an identity that collapses to an existing shared operand reuses it in
+            // 0 instructions instead of rebuilding its expanded definition.
+            if (cand.node_limit == 0 && !for_readers && emitted.size() >= 3
+                && options_.max_shared_cuts > 0 && !shared_cut_checked.contains(cand.root))
+            {
+                auto shared = SharedCutMbaCandidate(
+                    cand, options_.min_ast_size, options_.max_vars, options_.max_shared_cuts,
+                    options_tag, options_.cost_model, options_.max_tree_nodes, demanded
+                );
+                if (!shared.empty()
+                    && !attempted.contains({ shared[0].root, shared[0].node_limit }))
+                {
+                    shared_cut_checked.insert(cand.root);
+                    const int64_t full_savings =
+                        static_cast< int64_t >(by_tree ? cand.tree_size : live_dying.size())
+                        - static_cast< int64_t >(emitted.size());
+                    shared_cut_min_savings[cand.root] = full_savings;
+                    discard_rewrite();
+                    stats.rebuild_nanoseconds += since(rebuild_begin);
+                    auto *saved_root      = cand.root;
+                    const auto saved_fp   = cand.fingerprint;
+                    const auto saved_orig = origins[index];
+                    MBACandidate saved_cand = std::move(candidates[index]);
+                    candidates[index].root        = saved_root;
+                    candidates[index].fingerprint = saved_fp;
+                    attempted.insert({ shared[0].root, shared[0].node_limit });
+                    candidates.push_back(std::move(shared[0]));
+                    origins.push_back(CandidateOrigin::kSharedCut);
+                    queue_key(candidates.back());
+                    candidates.push_back(std::move(saved_cand));
+                    origins.push_back(saved_orig);
+                    queue_key(candidates.back());
+                    continue;
+                }
+            }
             llvm::SmallVector< llvm::Use *, 8 > reader_uses;
             if (for_readers) {
                 for (llvm::Use *use : cand.reader_uses) {

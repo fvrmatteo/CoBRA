@@ -40,12 +40,15 @@ namespace cobra {
         // atoms not replaced, or non-collected nodes replaced with
         // virtual variables).
         //
-        // Any arithmetic-rooted subtree (`+`, `*`, `-`) directly under a bitwise
-        // operator breaks semilinearity — even when it internally holds casts/shifts
-        // (e.g. `sext`/`ashr`) — and lifting it exposes outer identities like
-        // `~(X | Y) - (X & Y) -> -X - Y - 1`.
+        // Any comparison-free arithmetic-rooted subtree (`+`, `*`, `-`) directly
+        // under a bitwise operator breaks semilinearity — even when it internally
+        // holds casts/shifts (e.g. `sext`/`ashr`) — and lifting it exposes outer
+        // identities like `~(X | Y) - (X & Y) -> -X - Y - 1`. Subtrees containing
+        // comparisons (such as `ssub.sat` / `select`) stay unlifted so outer
+        // comparison/free-leaf readings remain intact.
         bool ShouldLift(const Expr &node, bool parent_is_bitwise) {
-            return parent_is_bitwise && IsArithmeticRoot(node.kind) && HasVarDep(node);
+            return parent_is_bitwise && IsArithmeticRoot(node.kind) && HasVarDep(node)
+                && !ContainsComparison(node);
         }
 
         void CollectLiftableAtoms(

@@ -125,6 +125,11 @@ namespace cobra {
         // it was given; the large budgets are spent on the ones that do not.
         uint32_t max_budget_scale = 8;
 
+        // Optional per-pass wall-clock budget in milliseconds (0 = unlimited).
+        // When expired, remaining queued candidates are marked `left_for_later`
+        // (never fingerprinted as unsimplifiable) and withdrawn from background workers.
+        uint32_t max_pass_ms = 0;
+
         // Decline a candidate whose tree stands on a value a loop carries.
         //
         // The collection looks through phis, handing on one arm, so a phi at the head

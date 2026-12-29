@@ -356,6 +356,10 @@ namespace cobra {
         // Used by RunBuildSignatureState on the first (non-rewritten)
         // pass to match legacy signature computation exactly.
         std::vector< uint64_t > input_sig;
+        // Cost of the raw input expression (before pre-simplification / pattern
+        // folding), used to detect no-op lift/substitute round-trips without
+        // discarding genuine pattern-level reductions.
+        std::optional< ExprCost > input_cost;
         // Whether the NOT-over-arith lowering fired on the input.
         // When true, RunBuildSignatureState must recompute the
         // signature from the AST because the parser's sig is stale.
