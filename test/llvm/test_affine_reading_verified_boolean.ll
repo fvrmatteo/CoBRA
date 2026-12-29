@@ -54,8 +54,7 @@ define i32 @packed_word(i16 %a, i16 %b) {
 ;
 ; CHECK-LABEL: @sign_extension(
 ; CHECK-NOT: lshr
-; CHECK: [[F:%[a-z0-9.]+]] = xor i64 %x, 2147483648
-; CHECK-NEXT: [[S:%[a-z0-9.]+]] = add i64 [[F]], -2147483648
+; CHECK: [[S:%[a-z0-9.]+]] = sext i32 %v to i64
 ; CHECK-NEXT: ret i64 [[S]]
 define i64 @sign_extension(i32 %v) {
   %x = zext i32 %v to i64

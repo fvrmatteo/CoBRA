@@ -105,6 +105,7 @@ namespace cobra {
         {
             std::unordered_multimap< size_t, std::pair< const Expr *, llvm::Value * > > built;
             llvm::SmallPtrSet< llvm::Instruction *, 16 > own_created;
+            const Expr *root_expr = nullptr;
         };
 
         llvm::Value *Built(llvm::Value *value, IrReuse *reuse, SubtreeMemo *memo = nullptr) {
@@ -549,6 +550,7 @@ namespace cobra {
     ) {
         (void) condition_forms;
         SubtreeMemo memo;
+        memo.root_expr = &expr;
         // Always enable intra-rewrite CSE (`&memo`) and canonical condition/sub/sext/select
         // lowering so rewrites match existing dominating SSA values and never duplicate
         // shared subexpressions.
@@ -697,6 +699,18 @@ namespace cobra {
                     }
                 }
                 const bool is_i1_leaf = i1_leaf_idx != UINT32_MAX;
+                uint32_t narrow_bit0_leaf_idx = UINT32_MAX;
+                if (!is_i1_leaf && read->bit == 0 && read->source->kind == Expr::Kind::kVariable) {
+                    const uint32_t li = var_map.empty() ? read->source->var_index
+                                                        : var_map[read->source->var_index];
+                    if (li < candidate.leaf_values.size()
+                        && candidate.leaf_values[li]->getType()->isIntegerTy()
+                        && candidate.leaf_values[li]->getType()->getIntegerBitWidth() < width)
+                    {
+                        narrow_bit0_leaf_idx = li;
+                    }
+                }
+                const bool is_narrow_bit0_leaf = narrow_bit0_leaf_idx != UINT32_MAX;
                 // Past what both build - the source's operands - the arithmetic
                 // spells the operators above the source (and a comparison as an
                 // `icmp` widened); the `select` spells the test of the bit and the
@@ -711,7 +725,10 @@ namespace cobra {
                 // need of is one more instruction its folds have to see through.
                 // When the source is already an `icmp` or `i1` leaf, however, only
                 // `{0, 1}` and `{0, -1}` (which lower to a single `zext`/`sext`)
-                // beat a `select`.
+                // beat a `select`. Similarly, when a narrow integer leaf would need
+                // `zext + mask + mul + add` (`written >= 3`), `trunc to i1 + select`
+                // (2 ops) strictly beats the widened arithmetic even for 1-bit-apart
+                // constants.
                 const uint64_t apart = read->low ^ read->high;
                 const bool is_direct_ext =
                     read->low == 0 && (read->high == 1 || read->high == Bitmask(width));
@@ -723,9 +740,11 @@ namespace cobra {
                 // `zext`/`sext`; `{low=1/-1, high=0}` needs `select` to avoid `zext ^ 1`.
                 const bool readable = compares ? is_ext_pair
                     : is_i1_leaf               ? is_direct_ext
-                                               : (std::popcount(apart) < 2
-                                                  || ((read->low == 0 || read->high == 0)
-                                                      && apart == Bitmask(width)));
+                    : (is_narrow_bit0_leaf && written >= 3 && !is_ext_pair)
+                        ? false
+                        : (std::popcount(apart) < 2
+                           || ((read->low == 0 || read->high == 0)
+                               && apart == Bitmask(width)));
                 // Even for `{0, 1}` / `{0, -1}` on a middle bit (e.g. `-((x >> 30) & 1)`),
                 // if the function already holds a dominating `(x & (1 << bit)) ==/!= 0`
                 // comparison, reusing that `icmp` emits a single `select`/`zext`/`sext`
@@ -770,6 +789,11 @@ namespace cobra {
                     bool flipped     = false;
                     if (is_i1_leaf) {
                         bit = leaf_value(i1_leaf_idx);
+                    } else if (is_narrow_bit0_leaf) {
+                        bit = EmitCast(
+                            llvm::Instruction::Trunc, leaf_value(narrow_bit0_leaf_idx),
+                            builder.getInt1Ty(), builder, "cobra.bit", reuse, memo
+                        );
                     } else if (compares) {
                         std::tie(bit, flipped) = condition_with_flip(*read->source, true);
                     } else {
@@ -840,6 +864,100 @@ namespace cobra {
             }
 
             case Expr::Kind::kAdd: {
+                // Recognize sign-extension lowering `((x & Bitmask(w)) ^ 2^(w-1)) + (-2^(w-1))`
+                // and `((zext i{w} v) ^ 2^(w-1)) + (-2^(w-1))` and emit a single `sext`
+                // instead of `zext + xor + add` (3 ops -> 1 op).
+                if (condition_forms) {
+                    const uint32_t out_w = int_ty->getBitWidth();
+                    const uint64_t out_m = Bitmask(out_w);
+                    for (unsigned side = 0; side < 2; ++side) {
+                        const auto &c_node = *expr.children[side];
+                        const auto &x_node = *expr.children[1 - side];
+                        if (c_node.kind != Expr::Kind::kConstant
+                            || x_node.kind != Expr::Kind::kXor || x_node.children.size() != 2)
+                        {
+                            continue;
+                        }
+                        const uint64_t neg_sign = c_node.constant_val & out_m;
+                        const uint64_t sign     = (0ULL - neg_sign) & out_m;
+                        if (sign < 2 || !std::has_single_bit(sign)) {
+                            continue;
+                        }
+                        const uint32_t src_w = static_cast< uint32_t >(std::countr_zero(sign)) + 1;
+                        if (src_w >= out_w) {
+                            continue;
+                        }
+                        const Expr *xor_inner = nullptr;
+                        for (unsigned xs = 0; xs < 2; ++xs) {
+                            if (x_node.children[xs]->kind == Expr::Kind::kConstant
+                                && (x_node.children[xs]->constant_val & out_m) == sign)
+                            {
+                                xor_inner = x_node.children[1 - xs].get();
+                                break;
+                            }
+                        }
+                        if (xor_inner == nullptr) {
+                            continue;
+                        }
+                        const Expr *sext_src = nullptr;
+                        if (xor_inner->kind == Expr::Kind::kVariable) {
+                            const uint32_t li = var_map.empty() ? xor_inner->var_index
+                                                                : var_map[xor_inner->var_index];
+                            if (li < candidate.leaf_values.size()
+                                && candidate.leaf_values[li]->getType()->isIntegerTy(src_w))
+                            {
+                                return EmitCast(
+                                    llvm::Instruction::SExt, leaf_value(li), int_ty, builder,
+                                    "cobra.sext", reuse, memo
+                                );
+                            }
+                        } else if (xor_inner->kind == Expr::Kind::kAnd
+                                   && xor_inner->children.size() == 2)
+                        {
+                            const uint64_t src_mask = Bitmask(src_w);
+                            for (unsigned ms = 0; ms < 2; ++ms) {
+                                if (xor_inner->children[ms]->kind == Expr::Kind::kConstant
+                                    && (xor_inner->children[ms]->constant_val & out_m) == src_mask)
+                                {
+                                    sext_src = xor_inner->children[1 - ms].get();
+                                    break;
+                                }
+                            }
+                        }
+                        if (sext_src != nullptr) {
+                            if (sext_src->kind == Expr::Kind::kVariable) {
+                                const uint32_t li = var_map.empty() ? sext_src->var_index
+                                                                    : var_map[sext_src->var_index];
+                                if (li < candidate.leaf_values.size()
+                                    && candidate.leaf_values[li]->getType()->isIntegerTy(src_w))
+                                {
+                                    return EmitCast(
+                                        llvm::Instruction::SExt, leaf_value(li), int_ty, builder,
+                                        "cobra.sext", reuse, memo
+                                    );
+                                }
+                            }
+                            if (src_w == 8 || src_w == 16 || src_w == 32) {
+                                auto *wide_v = build(*sext_src);
+                                llvm::Value *narrow_v = nullptr;
+                                if (auto *z = llvm::dyn_cast< llvm::ZExtInst >(wide_v);
+                                    z != nullptr && z->getOperand(0)->getType()->isIntegerTy(src_w))
+                                {
+                                    narrow_v = z->getOperand(0);
+                                } else {
+                                    narrow_v = EmitCast(
+                                        llvm::Instruction::Trunc, wide_v, builder.getIntNTy(src_w),
+                                        builder, "cobra.trunc", reuse, memo
+                                    );
+                                }
+                                return EmitCast(
+                                    llvm::Instruction::SExt, narrow_v, int_ty, builder,
+                                    "cobra.sext", reuse, memo
+                                );
+                            }
+                        }
+                    }
+                }
                 // `x + -y` is `x - y`, the way the IR writes it (and a
                 // constant minus a value with it).
                 if (condition_forms) {
@@ -947,12 +1065,25 @@ namespace cobra {
                 auto *lhs = child(0);
                 auto *rhs = child(1);
                 // Drop redundant constant masks already implied by the built value's
-                // known zero bits (e.g. `(zext i32 %x to i64) & 3` when `%x` is
-                // already known `< 4`). Frozen leaves materialize as `freeze`, whose
+                // known zero/one bits (e.g. `(zext i32 %x to i64) & 3` when `%x` is
+                // already known `< 4`, or `(a | b) | C` when `b` already has all
+                // bits of `C` known 1). Frozen leaves materialize as `freeze`, whose
                 // `computeKnownBits` conservatively leaves frozen bits unknown.
-                if (expr.kind == Expr::Kind::kAnd && int_ty->getBitWidth() <= 64) {
+                if (int_ty->getBitWidth() <= 64) {
                     const uint64_t wmask = Bitmask(int_ty->getBitWidth());
-                    const auto redundant_and = [&](llvm::Value *val, llvm::Value *cst) -> bool {
+                    // At the root of a direct full-width replacement, bits outside
+                    // `candidate.demanded_mask` are don't-care (readers' poison flags
+                    // are stripped by `CobraPass` for partial-bits rewrites), so a root
+                    // mask that only constrains already-known or undemanded bits is
+                    // redundant.
+                    const uint64_t check_mask =
+                        (memo != nullptr && &expr == memo->root_expr && width == 0
+                         && candidate.sum_residual.empty()
+                         && candidate.slice_extension == SliceExtension::kNone
+                         && candidate.demanded_mask != 0)
+                            ? (candidate.demanded_mask & wmask)
+                            : wmask;
+                    const auto redundant_mask = [&](llvm::Value *val, llvm::Value *cst) -> bool {
                         const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(cst);
                         if (ci == nullptr || !val->getType()->isIntegerTy()
                             || val->getType()->getIntegerBitWidth() > 64)
@@ -962,13 +1093,17 @@ namespace cobra {
                         const llvm::KnownBits known = llvm::computeKnownBits(
                             val, builder.GetInsertBlock()->getModule()->getDataLayout()
                         );
-                        const uint64_t z = known.Zero.getZExtValue() & wmask;
-                        return ((~z & wmask) & ~ci->getZExtValue()) == 0;
+                        if (expr.kind == Expr::Kind::kAnd) {
+                            const uint64_t z = known.Zero.getZExtValue() & wmask;
+                            return (((~z & wmask) & ~ci->getZExtValue()) & check_mask) == 0;
+                        }
+                        const uint64_t o = known.One.getZExtValue() & wmask;
+                        return ((ci->getZExtValue() & wmask & ~o) & check_mask) == 0;
                     };
-                    if (redundant_and(lhs, rhs)) {
+                    if (redundant_mask(lhs, rhs)) {
                         return lhs;
                     }
-                    if (redundant_and(rhs, lhs)) {
+                    if (redundant_mask(rhs, lhs)) {
                         return rhs;
                     }
                 }

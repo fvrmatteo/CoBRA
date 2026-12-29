@@ -1211,195 +1211,182 @@ namespace cobra {
             return n;
         }
 
-        // Conservative upper bound on the unsigned value of `expr` at `bitwidth`.
+        struct KnownInfo
+        {
+            uint64_t known_zero     = 0;
+            unsigned __int128 max_v = 0;
+        };
+
+        using KnownInfoCache = std::unordered_map< const Expr *, KnownInfo >;
+
+        // Single-pass memoized conservative `(known_zero, max_unsigned_value)` at `bitwidth`.
         // Preserves exact sums like `(x & 0xFFFFFFFF) + 2 + (x & 1) <= 0x100000002`
-        // without bitmask rounding, enabling carry-bit known-zero proofs.
-        unsigned __int128 ExprMaxUnsignedValue(const Expr &expr, uint32_t bitwidth, unsigned depth = 0);
-
-        // Conservative bitmask of bits provably 0 in `expr` at `bitwidth`.
-        uint64_t ExprKnownZero(const Expr &expr, uint32_t bitwidth, unsigned depth = 0) {
+        // without exponential re-traversal of unshared DAG-expanded `Expr` trees.
+        KnownInfo ComputeKnownInfo(
+            const Expr &expr, uint32_t bitwidth, KnownInfoCache &cache, unsigned depth = 0
+        ) {
             const uint64_t full = Bitmask(bitwidth);
-            if (depth > 24) {
-                return 0;
+            if (depth > 32) {
+                return KnownInfo{ .known_zero = 0, .max_v = full };
             }
+            if (const auto it = cache.find(&expr); it != cache.end()) {
+                return it->second;
+            }
+            const auto high_zeros_from_max = [&](unsigned __int128 mv) -> uint64_t {
+                if (mv > static_cast< unsigned __int128 >(full)) {
+                    return 0;
+                }
+                const uint64_t hi_mask = mv == 0
+                    ? 0ULL
+                    : Bitmask(static_cast< uint32_t >(
+                          64 - std::countl_zero(static_cast< uint64_t >(mv))
+                      ));
+                return (~hi_mask) & full;
+            };
+            KnownInfo out{ .known_zero = 0, .max_v = full };
             switch (expr.kind) {
-                case Expr::Kind::kConstant:
-                    return (~expr.constant_val) & full;
+                case Expr::Kind::kConstant: {
+                    const uint64_t cv = expr.constant_val & full;
+                    out.known_zero    = (~cv) & full;
+                    out.max_v         = cv;
+                    break;
+                }
                 case Expr::Kind::kCmpEq:
                 case Expr::Kind::kCmpUlt:
                 case Expr::Kind::kCmpSlt:
-                    return (~uint64_t{ 1 }) & full;
+                    out.known_zero = (~uint64_t{ 1 }) & full;
+                    out.max_v      = 1;
+                    break;
                 case Expr::Kind::kAnd:
                     if (expr.children.size() == 2) {
-                        return (ExprKnownZero(*expr.children[0], bitwidth, depth + 1)
-                                | ExprKnownZero(*expr.children[1], bitwidth, depth + 1))
-                            & full;
+                        const KnownInfo l = ComputeKnownInfo(*expr.children[0], bitwidth, cache, depth + 1);
+                        const KnownInfo r = ComputeKnownInfo(*expr.children[1], bitwidth, cache, depth + 1);
+                        out.known_zero    = (l.known_zero | r.known_zero) & full;
+                        const unsigned __int128 kz_max = (~out.known_zero) & full;
+                        out.max_v = std::min({ l.max_v, r.max_v, kz_max });
                     }
-                    return 0;
+                    break;
                 case Expr::Kind::kOr:
                 case Expr::Kind::kXor:
                     if (expr.children.size() == 2) {
-                        return ExprKnownZero(*expr.children[0], bitwidth, depth + 1)
-                            & ExprKnownZero(*expr.children[1], bitwidth, depth + 1) & full;
+                        const KnownInfo l = ComputeKnownInfo(*expr.children[0], bitwidth, cache, depth + 1);
+                        const KnownInfo r = ComputeKnownInfo(*expr.children[1], bitwidth, cache, depth + 1);
+                        out.known_zero    = (l.known_zero & r.known_zero) & full;
+                        out.max_v         = (~out.known_zero) & full;
                     }
-                    return 0;
-                case Expr::Kind::kShr: {
-                    if (expr.children.size() != 1) {
-                        return 0;
-                    }
-                    if (expr.constant_val >= bitwidth) {
-                        return full;
-                    }
-                    const uint64_t cz = ExprKnownZero(*expr.children[0], bitwidth, depth + 1);
-                    const uint64_t high_zeros =
-                        expr.constant_val == 0 ? 0ULL : (~Bitmask(bitwidth - static_cast< uint32_t >(expr.constant_val)));
-                    uint64_t res = ((cz >> expr.constant_val) | high_zeros) & full;
-                    const unsigned __int128 max_v =
-                        ExprMaxUnsignedValue(*expr.children[0], bitwidth, depth + 1) >> expr.constant_val;
-                    if (max_v <= static_cast< unsigned __int128 >(full)) {
-                        const uint64_t hi_mask = max_v == 0
-                            ? 0ULL
-                            : Bitmask(static_cast< uint32_t >(
-                                  64 - std::countl_zero(static_cast< uint64_t >(max_v))
-                              ));
-                        res |= (~hi_mask) & full;
-                    }
-                    return res;
-                }
-                case Expr::Kind::kMul: {
-                    if (expr.children.size() != 2) {
-                        return 0;
-                    }
-                    for (size_t side = 0; side < 2; ++side) {
-                        if (expr.children[side]->kind == Expr::Kind::kConstant) {
-                            const uint64_t cv = expr.children[side]->constant_val & full;
-                            if (cv == 0) {
-                                return full;
-                            }
-                            const uint32_t tz = static_cast< uint32_t >(std::countr_zero(cv));
-                            if (std::has_single_bit(cv)) {
-                                const uint64_t cz =
-                                    ExprKnownZero(*expr.children[1 - side], bitwidth, depth + 1);
-                                return ((cz << tz) | Bitmask(tz)) & full;
-                            }
-                            return Bitmask(tz) & full;
-                        }
-                    }
-                    const uint64_t lnz = (~ExprKnownZero(*expr.children[0], bitwidth, depth + 1)) & full;
-                    const uint64_t rnz = (~ExprKnownZero(*expr.children[1], bitwidth, depth + 1)) & full;
-                    if (lnz == 0 || rnz == 0) {
-                        return full;
-                    }
-                    const uint32_t tz = static_cast< uint32_t >(std::countr_zero(lnz) + std::countr_zero(rnz));
-                    return tz >= bitwidth ? full : Bitmask(tz);
-                }
-                case Expr::Kind::kAdd: {
-                    if (expr.children.size() != 2) {
-                        return 0;
-                    }
-                    const uint64_t lnz = (~ExprKnownZero(*expr.children[0], bitwidth, depth + 1)) & full;
-                    const uint64_t rnz = (~ExprKnownZero(*expr.children[1], bitwidth, depth + 1)) & full;
-                    if (lnz == 0) {
-                        return (~rnz) & full;
-                    }
-                    if (rnz == 0) {
-                        return (~lnz) & full;
-                    }
-                    const uint32_t tz = static_cast< uint32_t >(
-                        std::min(std::countr_zero(lnz), std::countr_zero(rnz))
-                    );
-                    uint64_t high_zeros = 0;
-                    const unsigned __int128 max_sum =
-                        ExprMaxUnsignedValue(*expr.children[0], bitwidth, depth + 1)
-                        + ExprMaxUnsignedValue(*expr.children[1], bitwidth, depth + 1);
-                    if (max_sum <= static_cast< unsigned __int128 >(full)) {
-                        const uint64_t hi_mask = max_sum == 0
-                            ? 0ULL
-                            : Bitmask(static_cast< uint32_t >(
-                                  64 - std::countl_zero(static_cast< uint64_t >(max_sum))
-                              ));
-                        high_zeros = (~hi_mask) & full;
-                    }
-                    return (Bitmask(tz) | high_zeros) & full;
-                }
-                case Expr::Kind::kNeg: {
-                    if (expr.children.size() != 1) {
-                        return 0;
-                    }
-                    const uint64_t nz = (~ExprKnownZero(*expr.children[0], bitwidth, depth + 1)) & full;
-                    if (nz == 0) {
-                        return full;
-                    }
-                    return Bitmask(static_cast< uint32_t >(std::countr_zero(nz)));
-                }
-                case Expr::Kind::kNot: {
-                    if (expr.children.size() == 1 && expr.children[0]->kind == Expr::Kind::kConstant) {
-                        return expr.children[0]->constant_val & full;
-                    }
-                    return 0;
-                }
-                default:
-                    return 0;
-            }
-        }
-
-        unsigned __int128 ExprMaxUnsignedValue(const Expr &expr, uint32_t bitwidth, unsigned depth) {
-            const uint64_t full = Bitmask(bitwidth);
-            if (depth > 24) {
-                return full;
-            }
-            switch (expr.kind) {
-                case Expr::Kind::kConstant:
-                    return expr.constant_val & full;
-                case Expr::Kind::kCmpEq:
-                case Expr::Kind::kCmpUlt:
-                case Expr::Kind::kCmpSlt:
-                    return 1;
-                case Expr::Kind::kAnd:
-                    if (expr.children.size() == 2) {
-                        const unsigned __int128 lm = ExprMaxUnsignedValue(*expr.children[0], bitwidth, depth + 1);
-                        const unsigned __int128 rm = ExprMaxUnsignedValue(*expr.children[1], bitwidth, depth + 1);
-                        const unsigned __int128 kz = (~ExprKnownZero(expr, bitwidth, depth + 1)) & full;
-                        return std::min({ lm, rm, kz });
-                    }
-                    return full;
-                case Expr::Kind::kOr:
-                case Expr::Kind::kXor:
-                    if (expr.children.size() == 2) {
-                        return (~ExprKnownZero(expr, bitwidth, depth + 1)) & full;
-                    }
-                    return full;
+                    break;
                 case Expr::Kind::kShr:
                     if (expr.children.size() == 1) {
                         if (expr.constant_val >= bitwidth) {
-                            return 0;
+                            out.known_zero = full;
+                            out.max_v      = 0;
+                        } else {
+                            const KnownInfo c =
+                                ComputeKnownInfo(*expr.children[0], bitwidth, cache, depth + 1);
+                            const uint64_t high_zeros = expr.constant_val == 0
+                                ? 0ULL
+                                : (~Bitmask(bitwidth - static_cast< uint32_t >(expr.constant_val)));
+                            out.max_v      = c.max_v >> expr.constant_val;
+                            out.known_zero = ((c.known_zero >> expr.constant_val) | high_zeros
+                                              | high_zeros_from_max(out.max_v))
+                                & full;
                         }
-                        return ExprMaxUnsignedValue(*expr.children[0], bitwidth, depth + 1) >> expr.constant_val;
                     }
-                    return full;
-                case Expr::Kind::kAdd:
-                    if (expr.children.size() == 2) {
-                        const unsigned __int128 sum =
-                            ExprMaxUnsignedValue(*expr.children[0], bitwidth, depth + 1)
-                            + ExprMaxUnsignedValue(*expr.children[1], bitwidth, depth + 1);
-                        return sum <= static_cast< unsigned __int128 >(full) ? sum : full;
-                    }
-                    return full;
+                    break;
                 case Expr::Kind::kMul:
                     if (expr.children.size() == 2) {
-                        const unsigned __int128 lm = ExprMaxUnsignedValue(*expr.children[0], bitwidth, depth + 1);
-                        const unsigned __int128 rm = ExprMaxUnsignedValue(*expr.children[1], bitwidth, depth + 1);
-                        if (lm == 0 || rm == 0) {
-                            return 0;
+                        const KnownInfo l = ComputeKnownInfo(*expr.children[0], bitwidth, cache, depth + 1);
+                        const KnownInfo r = ComputeKnownInfo(*expr.children[1], bitwidth, cache, depth + 1);
+                        if (l.max_v == 0 || r.max_v == 0) {
+                            out.known_zero = full;
+                            out.max_v      = 0;
+                            break;
                         }
-                        if (lm <= static_cast< unsigned __int128 >(full) / rm) {
-                            return lm * rm;
+                        if (l.max_v <= static_cast< unsigned __int128 >(full) / r.max_v) {
+                            out.max_v = l.max_v * r.max_v;
+                        } else {
+                            out.max_v = full;
+                        }
+                        bool handled_const = false;
+                        for (size_t side = 0; side < 2; ++side) {
+                            if (expr.children[side]->kind == Expr::Kind::kConstant) {
+                                const uint64_t cv = expr.children[side]->constant_val & full;
+                                const uint32_t tz = static_cast< uint32_t >(std::countr_zero(cv));
+                                if (std::has_single_bit(cv)) {
+                                    const uint64_t cz = side == 0 ? r.known_zero : l.known_zero;
+                                    out.known_zero    = ((cz << tz) | Bitmask(tz)) & full;
+                                } else {
+                                    out.known_zero = Bitmask(tz) & full;
+                                }
+                                handled_const = true;
+                                break;
+                            }
+                        }
+                        if (!handled_const) {
+                            const uint64_t lnz = (~l.known_zero) & full;
+                            const uint64_t rnz = (~r.known_zero) & full;
+                            const uint32_t tz  = static_cast< uint32_t >(
+                                std::countr_zero(lnz) + std::countr_zero(rnz)
+                            );
+                            out.known_zero = tz >= bitwidth ? full : Bitmask(tz);
+                        }
+                        out.known_zero |= high_zeros_from_max(out.max_v);
+                        out.known_zero &= full;
+                    }
+                    break;
+                case Expr::Kind::kAdd:
+                    if (expr.children.size() == 2) {
+                        const KnownInfo l = ComputeKnownInfo(*expr.children[0], bitwidth, cache, depth + 1);
+                        const KnownInfo r = ComputeKnownInfo(*expr.children[1], bitwidth, cache, depth + 1);
+                        const uint64_t lnz = (~l.known_zero) & full;
+                        const uint64_t rnz = (~r.known_zero) & full;
+                        if (lnz == 0) {
+                            out = r;
+                            break;
+                        }
+                        if (rnz == 0) {
+                            out = l;
+                            break;
+                        }
+                        const uint32_t tz = static_cast< uint32_t >(
+                            std::min(std::countr_zero(lnz), std::countr_zero(rnz))
+                        );
+                        const unsigned __int128 sum = l.max_v + r.max_v;
+                        out.max_v                   = sum <= static_cast< unsigned __int128 >(full) ? sum : full;
+                        out.known_zero              = (Bitmask(tz) | high_zeros_from_max(sum)) & full;
+                    }
+                    break;
+                case Expr::Kind::kNeg:
+                    if (expr.children.size() == 1) {
+                        const KnownInfo c = ComputeKnownInfo(*expr.children[0], bitwidth, cache, depth + 1);
+                        const uint64_t nz = (~c.known_zero) & full;
+                        if (nz == 0) {
+                            out.known_zero = full;
+                            out.max_v      = 0;
+                        } else {
+                            out.known_zero = Bitmask(static_cast< uint32_t >(std::countr_zero(nz)));
+                            out.max_v      = (~out.known_zero) & full;
                         }
                     }
-                    return full;
+                    break;
+                case Expr::Kind::kNot:
+                    if (expr.children.size() == 1 && expr.children[0]->kind == Expr::Kind::kConstant) {
+                        const uint64_t nv = (~expr.children[0]->constant_val) & full;
+                        out.known_zero    = (~nv) & full;
+                        out.max_v         = nv;
+                    }
+                    break;
                 default:
-                    return (~ExprKnownZero(expr, bitwidth, depth + 1)) & full;
+                    break;
             }
+            cache.emplace(&expr, out);
+            return out;
+        }
+
+        // Conservative bitmask of bits provably 0 in `expr` at `bitwidth`.
+        uint64_t ExprKnownZero(const Expr &expr, uint32_t bitwidth) {
+            KnownInfoCache cache;
+            return ComputeKnownInfo(expr, bitwidth, cache).known_zero;
         }
 
         // True when `expr` is already a trivial comparison/boolean form (`cmp`,
@@ -1426,38 +1413,84 @@ namespace cobra {
             return false;
         }
 
-        // Exact bit-slice decomposition of `(base >> shift) & mask` (with `shift == 0`
-        // allowed for `base & mask`). Returns nullopt if `e` does not have this shape.
+        // Exact bit-slice decomposition of `(base >> shift) & mask` (`shift > 0`),
+        // `(base << (-shift)) & mask` (`shift < 0`), or `base & mask` (`shift == 0`).
+        // Returns nullopt if `e` does not have this shape.
         struct ShiftedMaskSlice
         {
             const Expr *base = nullptr;
-            uint32_t shift   = 0;
+            int32_t shift    = 0;
             uint64_t mask    = 0;
         };
 
         std::optional< ShiftedMaskSlice > MatchShiftedMaskSlice(const Expr &e, uint32_t bitwidth) {
             const uint64_t full = Bitmask(bitwidth);
+            auto match_inner = [&](const Expr &inner, uint64_t m) -> std::optional< ShiftedMaskSlice > {
+                if (inner.kind == Expr::Kind::kShr && inner.children.size() == 1
+                    && inner.constant_val < bitwidth)
+                {
+                    const auto s = static_cast< int32_t >(inner.constant_val);
+                    return ShiftedMaskSlice{ inner.children[0].get(), s,
+                                             m & Bitmask(bitwidth - static_cast< uint32_t >(s)) };
+                }
+                if (inner.kind == Expr::Kind::kMul && inner.children.size() == 2) {
+                    for (size_t ms = 0; ms < 2; ++ms) {
+                        if (inner.children[ms]->kind == Expr::Kind::kConstant) {
+                            const uint64_t cv = inner.children[ms]->constant_val & full;
+                            if (cv > 1 && std::has_single_bit(cv)) {
+                                const auto tz = static_cast< uint32_t >(std::countr_zero(cv));
+                                if (tz < bitwidth) {
+                                    return ShiftedMaskSlice{
+                                        inner.children[1 - ms].get(), -static_cast< int32_t >(tz),
+                                        m & ((~Bitmask(tz)) & full)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                return ShiftedMaskSlice{ &inner, 0, m };
+            };
             if (e.kind == Expr::Kind::kAnd && e.children.size() == 2) {
                 for (size_t side = 0; side < 2; ++side) {
                     if (e.children[side]->kind == Expr::Kind::kConstant) {
                         const uint64_t m = e.children[side]->constant_val & full;
-                        const Expr &inner = *e.children[1 - side];
-                        if (inner.kind == Expr::Kind::kShr && inner.children.size() == 1
-                            && inner.constant_val < bitwidth)
-                        {
-                            const uint32_t s = static_cast< uint32_t >(inner.constant_val);
-                            return ShiftedMaskSlice{ inner.children[0].get(), s,
-                                                     m & Bitmask(bitwidth - s) };
-                        }
-                        return ShiftedMaskSlice{ &inner, 0, m };
+                        return match_inner(*e.children[1 - side], m);
                     }
                 }
             }
             if (e.kind == Expr::Kind::kShr && e.children.size() == 1 && e.constant_val < bitwidth) {
-                const uint32_t s = static_cast< uint32_t >(e.constant_val);
-                return ShiftedMaskSlice{ e.children[0].get(), s, Bitmask(bitwidth - s) };
+                return match_inner(e, full);
+            }
+            if (e.kind == Expr::Kind::kMul && e.children.size() == 2) {
+                auto res = match_inner(e, full);
+                if (res && res->shift < 0) {
+                    return res;
+                }
             }
             return std::nullopt;
+        }
+
+        std::unique_ptr< Expr > BuildShiftedMaskSlice(
+            const Expr &base, int32_t shift, uint64_t mask, uint64_t demanded, uint32_t bitwidth
+        ) {
+            const uint64_t full = Bitmask(bitwidth);
+            auto base_clone     = CloneExpr(base);
+            std::unique_ptr< Expr > shifted;
+            if (shift == 0) {
+                shifted = std::move(base_clone);
+            } else if (shift > 0) {
+                shifted = Expr::LogicalShr(std::move(base_clone), static_cast< uint32_t >(shift));
+            } else {
+                shifted = Expr::Mul(
+                    std::move(base_clone),
+                    Expr::Constant(uint64_t{ 1 } << static_cast< uint32_t >(-shift))
+                );
+            }
+            if ((mask & demanded) == demanded) {
+                return shifted;
+            }
+            return Expr::BitwiseAnd(std::move(shifted), Expr::Constant(mask & full));
         }
 
         // Prune subterms that contribute zero to `demanded` (arbitrary bitmask) through
@@ -1542,8 +1575,8 @@ namespace cobra {
                                 if (other->kind == Expr::Kind::kAnd && other->children.size() == 2) {
                                     for (size_t s2 = 0; s2 < 2; ++s2) {
                                         if (other->children[s2]->kind == Expr::Kind::kConstant) {
-                                            const uint64_t merged =
-                                                cv & other->children[s2]->constant_val & full;
+                                            const uint64_t inner_c = other->children[s2]->constant_val & full;
+                                            const uint64_t merged  = cv & inner_c & full;
                                             changed = true;
                                             if ((merged & demanded) == 0) {
                                                 if (other->children[1 - s2]->kind != Expr::Kind::kConstant) {
@@ -1551,9 +1584,13 @@ namespace cobra {
                                                 }
                                                 return Expr::Constant(0);
                                             }
+                                            // If `cv` clears ONLY undemanded bits relative to `inner_c`,
+                                            // keep `inner_c` so `IRReconstructor` can elide known-zero masks.
+                                            const uint64_t keep_c =
+                                                ((inner_c & demanded) == (merged & demanded)) ? inner_c : merged;
                                             return Expr::BitwiseAnd(
                                                 std::move(other->children[1 - s2]),
-                                                Expr::Constant(merged)
+                                                Expr::Constant(keep_c)
                                             );
                                         }
                                     }
@@ -1693,17 +1730,9 @@ namespace cobra {
                                 }
                             }
                             if (merged_any) {
-                                auto base_clone = CloneExpr(*si->base);
-                                auto shifted    = si->shift == 0
-                                    ? std::move(base_clone)
-                                    : Expr::LogicalShr(std::move(base_clone), si->shift);
-                                if ((combined_mask & demanded) == demanded) {
-                                    terms[i] = std::move(shifted);
-                                } else {
-                                    terms[i] = Expr::BitwiseAnd(
-                                        std::move(shifted), Expr::Constant(combined_mask & full)
-                                    );
-                                }
+                                terms[i] = BuildShiftedMaskSlice(
+                                    *si->base, si->shift, combined_mask, demanded, bitwidth
+                                );
                             }
                         }
                         if (had_const && (const_acc & demanded) != 0) {
@@ -1747,6 +1776,56 @@ namespace cobra {
                             changed          = true;
                             meaningful_prune = true;
                             return Expr::Constant(0);
+                        }
+                        // Exact single-bit adjacent-shift carry identity:
+                        // For single demanded bit `1 << b` (`b + k + 1 < bitwidth`),
+                        // `((X >> (k + 1)) ^ (X >> k))` at bit `b` equals
+                        // `((X + (1 << (b + k))) >> (k + 1))` at bit `b`, because adding
+                        // `1 << (b + k)` carries into bit `b + k + 1` iff bit `b + k` is 1.
+                        if (std::has_single_bit(demanded) && l->kind == Expr::Kind::kShr
+                            && r->kind == Expr::Kind::kShr && l->children.size() == 1
+                            && r->children.size() == 1
+                            && ExprStructurallyEqual(*l->children[0], *r->children[0]))
+                        {
+                            const uint64_t k1 = l->constant_val;
+                            const uint64_t k2 = r->constant_val;
+                            if (k1 + 1 == k2 || k2 + 1 == k1) {
+                                const uint32_t b = static_cast< uint32_t >(std::countr_zero(demanded));
+                                const uint64_t k = std::min(k1, k2);
+                                if (b + k + 1 < bitwidth) {
+                                    const uint64_t delta = uint64_t{ 1 } << (b + k);
+                                    auto base_x          = std::move(l->children[0]);
+                                    std::unique_ptr< Expr > shifted_sum;
+                                    if (base_x->kind == Expr::Kind::kAdd && base_x->children.size() == 2) {
+                                        if (base_x->children[1]->kind == Expr::Kind::kConstant) {
+                                            const uint64_t nc =
+                                                (base_x->children[1]->constant_val + delta) & full;
+                                            shifted_sum = nc == 0
+                                                ? std::move(base_x->children[0])
+                                                : Expr::Add(
+                                                      std::move(base_x->children[0]),
+                                                      Expr::Constant(nc)
+                                                  );
+                                        } else if (base_x->children[0]->kind == Expr::Kind::kConstant) {
+                                            const uint64_t nc =
+                                                (base_x->children[0]->constant_val + delta) & full;
+                                            shifted_sum = nc == 0
+                                                ? std::move(base_x->children[1])
+                                                : Expr::Add(
+                                                      std::move(base_x->children[1]),
+                                                      Expr::Constant(nc)
+                                                  );
+                                        }
+                                    }
+                                    if (!shifted_sum) {
+                                        shifted_sum =
+                                            Expr::Add(std::move(base_x), Expr::Constant(delta));
+                                    }
+                                    changed          = true;
+                                    meaningful_prune = true;
+                                    return Expr::LogicalShr(std::move(shifted_sum), k + 1);
+                                }
+                            }
                         }
                         // Fold `(A ^ K1) ^ K2 -> A ^ (K1 ^ K2)` and
                         // `((A ^ K1) & M) ^ K2 -> (A & M) ^ ((K1 & M) ^ K2)`.
@@ -1866,6 +1945,80 @@ namespace cobra {
                                     changed          = true;
                                     meaningful_prune = true;
                                     return std::move(node->children[0]);
+                                }
+                            }
+                            // Exact branchless MSB zero-test:
+                            // `((-Y * 2^k) >>u (W - 1)) == (Y != 0)` whenever the top `k + 1`
+                            // bits of `Y` are provably zero (so `0 <= Y * 2^k < 2^(W-1)` and
+                            // `Y * 2^k == 0` iff `Y == 0`).
+                            if (shift == bitwidth - 1 && bitwidth >= 2) {
+                                const auto try_zero_test = [&](std::unique_ptr< Expr > &y_node,
+                                                               uint32_t k_sh) -> std::unique_ptr< Expr > {
+                                    if (k_sh + 1 >= bitwidth || y_node->kind == Expr::Kind::kConstant) {
+                                        return nullptr;
+                                    }
+                                    const uint64_t need_zero =
+                                        (~Bitmask(bitwidth - 1 - k_sh)) & full;
+                                    if ((ExprKnownZero(*y_node, bitwidth) & need_zero) == need_zero) {
+                                        changed          = true;
+                                        meaningful_prune = true;
+                                        return Expr::BitwiseXor(
+                                            Expr::CmpEq(std::move(y_node), Expr::Constant(0)),
+                                            Expr::Constant(1)
+                                        );
+                                    }
+                                    return nullptr;
+                                };
+                                if (node->kind == Expr::Kind::kNeg && node->children.size() == 1) {
+                                    auto &inner = node->children[0];
+                                    if (inner->kind == Expr::Kind::kMul && inner->children.size() == 2) {
+                                        for (size_t ms = 0; ms < 2; ++ms) {
+                                            if (inner->children[ms]->kind == Expr::Kind::kConstant) {
+                                                const uint64_t cv = inner->children[ms]->constant_val & full;
+                                                if (cv != 0 && std::has_single_bit(cv)) {
+                                                    const uint32_t k_sh =
+                                                        static_cast< uint32_t >(std::countr_zero(cv));
+                                                    if (auto zt = try_zero_test(inner->children[1 - ms], k_sh)) {
+                                                        return zt;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (auto zt = try_zero_test(inner, 0)) {
+                                        return zt;
+                                    }
+                                } else if (node->kind == Expr::Kind::kMul && node->children.size() == 2) {
+                                    for (size_t ms = 0; ms < 2; ++ms) {
+                                        if (node->children[ms]->kind == Expr::Kind::kConstant) {
+                                            const uint64_t neg_cv =
+                                                (0ULL - node->children[ms]->constant_val) & full;
+                                            if (neg_cv != 0 && std::has_single_bit(neg_cv)) {
+                                                const uint32_t k_sh =
+                                                    static_cast< uint32_t >(std::countr_zero(neg_cv));
+                                                if (auto zt = try_zero_test(node->children[1 - ms], k_sh)) {
+                                                    return zt;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Distribute `>> shift` across `kOr(A, B)` when both sides are
+                            // shifted-mask slices (e.g. `(((x << 3) & M) | (x >> 29)) >> 2`).
+                            if (node->kind == Expr::Kind::kOr && node->children.size() == 2) {
+                                const auto can_dist = [&](const Expr &side) {
+                                    return side.kind == Expr::Kind::kConstant
+                                        || MatchShiftedMaskSlice(side, bitwidth).has_value();
+                                };
+                                if (can_dist(*node->children[0]) && can_dist(*node->children[1])) {
+                                    auto dl = self(self, std::move(node->children[0]), shift, out_dem);
+                                    auto dr = self(self, std::move(node->children[1]), shift, out_dem);
+                                    changed          = true;
+                                    meaningful_prune = true;
+                                    if (is_zero_on(*dl, out_dem)) { return dr; }
+                                    if (is_zero_on(*dr, out_dem)) { return dl; }
+                                    return Expr::BitwiseOr(std::move(dl), std::move(dr));
                                 }
                             }
                             // Push `>> shift` across `kAnd(_, M)` -> `(inner >> shift) & (M >> shift)`.
@@ -1989,6 +2142,50 @@ namespace cobra {
                             changed = true;
                             return Expr::Constant((l->constant_val + r->constant_val) & full);
                         }
+                        // Scaled adjacent-shift cancellation:
+                        // `((X >> s) & M) - ((X >> (s + tz)) & M2)` where `tz = countr_zero(M) > 0`
+                        // and `M >> tz` agrees with the live bits of `X >> (s + tz)` equals
+                        // `((1 << tz) - 1) * ((X >> (s + tz)) & (M >> tz))` (which for `tz == 1`
+                        // collapses directly to `(X >> (s + 1)) & (M >> 1)`).
+                        auto try_scaled_shift_sub = [&](const Expr &pos, const Expr &neg_wrap) -> std::unique_ptr< Expr > {
+                            if (neg_wrap.kind != Expr::Kind::kNeg || neg_wrap.children.size() != 1) {
+                                return nullptr;
+                            }
+                            auto sp = MatchShiftedMaskSlice(pos, bitwidth);
+                            auto sn = MatchShiftedMaskSlice(*neg_wrap.children[0], bitwidth);
+                            if (!sp || !sn || sp->shift < 0 || sn->shift <= sp->shift || sp->mask == 0) {
+                                return nullptr;
+                            }
+                            if (!ExprStructurallyEqual(*sp->base, *sn->base)) {
+                                return nullptr;
+                            }
+                            const uint32_t tz = static_cast< uint32_t >(std::countr_zero(sp->mask));
+                            if (tz == 0 || sp->shift + static_cast< int32_t >(tz) != sn->shift) {
+                                return nullptr;
+                            }
+                            const uint64_t scaled_m = sp->mask >> tz;
+                            const uint64_t base_nz  = (~ExprKnownZero(*sp->base, bitwidth)) & full;
+                            const uint64_t live_sh  = (base_nz >> static_cast< uint32_t >(sn->shift)) & full;
+                            if ((scaled_m & live_sh) != (sn->mask & live_sh)) {
+                                return nullptr;
+                            }
+                            changed          = true;
+                            meaningful_prune = true;
+                            auto core = BuildShiftedMaskSlice(
+                                *sn->base, sn->shift, sn->mask & live_sh, carry_mask, bitwidth
+                            );
+                            const uint64_t coeff = (uint64_t{ 1 } << tz) - 1;
+                            if (coeff == 1) {
+                                return core;
+                            }
+                            return Expr::Mul(Expr::Constant(coeff), std::move(core));
+                        };
+                        if (auto folded = try_scaled_shift_sub(*l, *r)) {
+                            return folded;
+                        }
+                        if (auto folded = try_scaled_shift_sub(*r, *l)) {
+                            return folded;
+                        }
                         return Expr::Add(std::move(l), std::move(r));
                     }
                     break;
@@ -2072,11 +2269,12 @@ namespace cobra {
                                                 if (auto slice = MatchShiftedMaskSlice(
                                                         *other->children[1 - xs], bitwidth
                                                     );
-                                                    slice && slice->shift >= tz)
+                                                    slice && slice->shift >= static_cast< int32_t >(tz))
                                                 {
-                                                    const uint32_t net_shr = slice->shift - tz;
+                                                    const uint32_t s_pos   = static_cast< uint32_t >(slice->shift);
+                                                    const uint32_t net_shr = s_pos - tz;
                                                     const uint64_t net_mask =
-                                                        ((slice->mask & Bitmask(bitwidth - slice->shift)) << tz)
+                                                        ((slice->mask & Bitmask(bitwidth - s_pos)) << tz)
                                                         & full;
                                                     const uint64_t shifted_k =
                                                         ((other->children[xs]->constant_val & full) << tz) & full;
@@ -2105,25 +2303,19 @@ namespace cobra {
                                         }
                                     }
                                     if (auto slice = MatchShiftedMaskSlice(*other, bitwidth);
-                                        slice && slice->shift >= tz)
+                                        slice && slice->shift > 0)
                                     {
-                                        const uint32_t net_shr = slice->shift - tz;
+                                        const uint32_t s_pos = static_cast< uint32_t >(slice->shift);
                                         const uint64_t net_mask =
-                                            ((slice->mask & Bitmask(bitwidth - slice->shift)) << tz) & full;
+                                            ((slice->mask & Bitmask(bitwidth - s_pos)) << tz) & full;
                                         changed          = true;
                                         meaningful_prune = true;
                                         if ((net_mask & demanded) == 0) {
                                             return Expr::Constant(0);
                                         }
-                                        auto base_clone = CloneExpr(*slice->base);
-                                        auto shifted    = net_shr == 0
-                                            ? std::move(base_clone)
-                                            : Expr::LogicalShr(std::move(base_clone), net_shr);
-                                        if ((net_mask & demanded) == demanded) {
-                                            return shifted;
-                                        }
-                                        return Expr::BitwiseAnd(
-                                            std::move(shifted), Expr::Constant(net_mask)
+                                        const int32_t net_shift = slice->shift - static_cast< int32_t >(tz);
+                                        return BuildShiftedMaskSlice(
+                                            *slice->base, net_shift, net_mask, demanded, bitwidth
                                         );
                                     }
                                 }
@@ -2228,6 +2420,9 @@ namespace cobra {
         // outcome's expression is in the index space of its `real_vars`, as
         // `Simplify` returns it, and it has been checked against the input on
         // the demanded bits at full width.
+        constexpr uint8_t kMaxDemandedRecursionDepth = 2;
+        constexpr size_t kMaxPreSimplifyNodes        = 1024;
+
         std::optional< SimplifyOutcome > SolveUnderDemandedMask(
             const std::vector< std::string > &vars, const Expr &expr, uint64_t mask,
             const Options &opts
@@ -2235,8 +2430,11 @@ namespace cobra {
             const uint32_t bitwidth = opts.bitwidth;
             const uint32_t width    = DemandedWidth(mask, bitwidth);
             if (width == 0) { return std::nullopt; }
-            const auto num_vars = static_cast< uint32_t >(vars.size());
+            const auto num_vars   = static_cast< uint32_t >(vars.size());
+            const size_t in_nodes = ExprNodeCount(expr);
 
+            if (!opts.skip_prune && opts.demanded_recursion_depth < kMaxDemandedRecursionDepth
+                && in_nodes <= kMaxPreSimplifyNodes)
             {
                 bool pruned_any       = false;
                 bool meaningful_prune = false;
@@ -2245,13 +2443,13 @@ namespace cobra {
                 );
                 if (pruned_any && meaningful_prune && pruned != nullptr
                     && !ExprStructurallyEqual(*pruned, expr)
-                    && ExprNodeCount(*pruned) < ExprNodeCount(expr))
+                    && ExprNodeCount(*pruned) < in_nodes)
                 {
                     auto compressed = CloneExpr(*pruned);
                     auto real_vars  = CompressToSupport(*compressed, vars);
                     const bool dropped_vars = real_vars.size() < vars.size();
                     const bool minimal_cmp  = IsMinimalComparisonForm(*compressed)
-                        && ExprNodeCount(*compressed) * 2 <= ExprNodeCount(expr);
+                        && (!ContainsComparison(expr) || ExprNodeCount(*compressed) * 2 <= in_nodes);
                     // Never hijack a comparison-bearing tree (such as `select(c, A, 0)`
                     // whose lowering contains `| (~(-c) & 0)`) unless pruning actually
                     // eliminated at least one live variable or collapsed the entire tree
@@ -2259,10 +2457,12 @@ namespace cobra {
                     if (!ContainsComparison(*compressed) || dropped_vars || minimal_cmp) {
                         // Try solving the pruned expression further first; if the solver
                         // cannot shrink it more, return the pruned form itself when verified.
-                        Options inner       = opts;
-                        inner.demanded_mask = mask;
-                        inner.evaluator     = Evaluator{};
-                        auto sig            = EvaluateBooleanSignature(
+                        Options inner                  = opts;
+                        inner.demanded_mask            = mask;
+                        inner.evaluator                = Evaluator{};
+                        inner.demanded_recursion_depth = static_cast< uint8_t >(opts.demanded_recursion_depth + 1);
+                        inner.skip_prune               = true;
+                        auto sig                       = EvaluateBooleanSignature(
                             *compressed, static_cast< uint32_t >(real_vars.size()), bitwidth
                         );
                         auto deeper = Simplify(sig, real_vars, compressed.get(), inner);
@@ -2288,8 +2488,8 @@ namespace cobra {
                                 return ok;
                             }
                         }
-                        if (dropped_vars || ExprNodeCount(*compressed) <= 6
-                            || ExprNodeCount(*compressed) * 2 <= ExprNodeCount(expr))
+                        if (dropped_vars || minimal_cmp || ExprNodeCount(*compressed) <= 6
+                            || ExprNodeCount(*compressed) * 2 <= in_nodes)
                         {
                             if (auto ok = VerifiedOnMask(
                                     vars, expr, std::move(compressed), std::move(real_vars), mask,
@@ -2309,6 +2509,12 @@ namespace cobra {
             // cancellation first (e.g., RCR-1 carry-select + `lshr(add/sub, 1)`),
             // which can eliminate the comparison completely.
             const auto try_shift_identities = [&]() -> std::optional< SimplifyOutcome > {
+                if (opts.skip_shift_identities
+                    || opts.demanded_recursion_depth >= kMaxDemandedRecursionDepth
+                    || in_nodes > kMaxPreSimplifyNodes)
+                {
+                    return std::nullopt;
+                }
                 bool strictly_reduced = false;
                 auto rewritten = RewriteShiftIdentities(expr, mask, bitwidth, &strictly_reduced);
                 if (!rewritten) { return std::nullopt; }
@@ -2319,11 +2525,13 @@ namespace cobra {
                 {
                     rewritten = std::move(pruned);
                 }
-                auto real_vars      = CompressToSupport(*rewritten, vars);
-                Options inner       = opts;
-                inner.demanded_mask = mask;
-                inner.evaluator     = Evaluator{};
-                auto sig            = EvaluateBooleanSignature(
+                auto real_vars                 = CompressToSupport(*rewritten, vars);
+                Options inner                  = opts;
+                inner.demanded_mask            = mask;
+                inner.evaluator                = Evaluator{};
+                inner.demanded_recursion_depth = static_cast< uint8_t >(opts.demanded_recursion_depth + 1);
+                inner.skip_shift_identities    = true;
+                auto sig                       = EvaluateBooleanSignature(
                     *rewritten, static_cast< uint32_t >(real_vars.size()), bitwidth
                 );
                 auto deeper = Simplify(sig, real_vars, rewritten.get(), inner);
@@ -2790,13 +2998,15 @@ namespace cobra {
                 if (auto peeled = SolveShiftedOperand(vars, *input_expr, demanded, opts)) {
                     return Ok< SimplifyOutcome >(std::move(*peeled));
                 }
-            } else if (demanded == kFull) {
+            } else if (demanded == kFull && opts.demanded_recursion_depth < kMaxDemandedRecursionDepth) {
+                const size_t in_nodes = ExprNodeCount(*input_expr);
                 // At full width, only preempt `DetectRootLowBitMask` / `LiftShifts`
                 // with `RewriteShiftIdentities` when a comparison-bearing carry-select
                 // is present (RCR-1 cancellation) or when no root low-bit mask exists
                 // (so `(expr & 0xFFFF)` still routes cleanly through `LiftShifts` first).
-                if (ContainsComparison(*input_expr)
-                    || !DetectRootLowBitMask(*input_expr, opts.bitwidth).has_value())
+                if (!opts.skip_shift_identities && in_nodes <= kMaxPreSimplifyNodes
+                    && (ContainsComparison(*input_expr)
+                        || !DetectRootLowBitMask(*input_expr, opts.bitwidth).has_value()))
                 {
                     bool strictly_reduced = false;
                     if (auto rewritten = RewriteShiftIdentities(
@@ -2813,11 +3023,13 @@ namespace cobra {
                         {
                             rewritten = std::move(pruned);
                         }
-                        auto real_vars      = CompressToSupport(*rewritten, vars);
-                        Options inner       = opts;
-                        inner.demanded_mask = UINT64_MAX;
-                        inner.evaluator     = Evaluator{};
-                        auto inner_sig      = EvaluateBooleanSignature(
+                        auto real_vars                 = CompressToSupport(*rewritten, vars);
+                        Options inner                  = opts;
+                        inner.demanded_mask            = UINT64_MAX;
+                        inner.evaluator                = Evaluator{};
+                        inner.demanded_recursion_depth = static_cast< uint8_t >(opts.demanded_recursion_depth + 1);
+                        inner.skip_shift_identities    = true;
+                        auto inner_sig                 = EvaluateBooleanSignature(
                             *rewritten, static_cast< uint32_t >(real_vars.size()), opts.bitwidth
                         );
                         auto deeper = Simplify(inner_sig, real_vars, rewritten.get(), inner);
@@ -2860,57 +3072,61 @@ namespace cobra {
                 // genuinely annihilate a non-constant subexpression or merge/collapse
                 // shifted-mask slices — and for comparison-bearing trees, only when live
                 // variables are strictly dropped (e.g. `((eflags_or_chain_with_ctpop) >> 6) & 1`).
-                bool pruned_any       = false;
-                bool meaningful_prune = false;
-                auto pruned           = PruneUndemandedBits(
-                    *input_expr, kFull, opts.bitwidth, pruned_any, meaningful_prune
-                );
-                if (pruned_any && meaningful_prune && pruned != nullptr
-                    && !ExprStructurallyEqual(*pruned, *input_expr)
-                    && ExprNodeCount(*pruned) < ExprNodeCount(*input_expr))
-                {
-                    auto real_vars = CompressToSupport(*pruned, vars);
-                    const bool minimal_cmp = IsMinimalComparisonForm(*pruned)
-                        && ExprNodeCount(*pruned) * 2 <= ExprNodeCount(*input_expr);
-                    if (real_vars.size() < vars.size() || !ContainsComparison(*pruned) || minimal_cmp) {
-                        Options inner       = opts;
-                        inner.demanded_mask = UINT64_MAX;
-                        inner.evaluator     = Evaluator{};
-                        auto inner_sig      = EvaluateBooleanSignature(
-                            *pruned, static_cast< uint32_t >(real_vars.size()), opts.bitwidth
-                        );
-                        auto deeper = Simplify(inner_sig, real_vars, pruned.get(), inner);
-                        if (deeper.has_value()
-                            && deeper->kind == SimplifyOutcome::Kind::kSimplified
-                            && deeper->expr != nullptr)
-                        {
-                            bool pruned_d     = false;
-                            bool meaningful_d = false;
-                            if (auto pd = PruneUndemandedBits(
-                                    *deeper->expr, kFull, opts.bitwidth, pruned_d, meaningful_d
-                                );
-                                pruned_d && pd != nullptr
-                                && ExprNodeCount(*pd) < ExprNodeCount(*deeper->expr))
+                if (!opts.skip_prune && in_nodes <= kMaxPreSimplifyNodes) {
+                    bool pruned_any       = false;
+                    bool meaningful_prune = false;
+                    auto pruned           = PruneUndemandedBits(
+                        *input_expr, kFull, opts.bitwidth, pruned_any, meaningful_prune
+                    );
+                    if (pruned_any && meaningful_prune && pruned != nullptr
+                        && !ExprStructurallyEqual(*pruned, *input_expr)
+                        && ExprNodeCount(*pruned) < in_nodes)
+                    {
+                        auto real_vars = CompressToSupport(*pruned, vars);
+                        const bool minimal_cmp = IsMinimalComparisonForm(*pruned)
+                            && (!ContainsComparison(*input_expr) || ExprNodeCount(*pruned) * 2 <= in_nodes);
+                        if (real_vars.size() < vars.size() || !ContainsComparison(*pruned) || minimal_cmp) {
+                            Options inner                  = opts;
+                            inner.demanded_mask            = UINT64_MAX;
+                            inner.evaluator                = Evaluator{};
+                            inner.demanded_recursion_depth = static_cast< uint8_t >(opts.demanded_recursion_depth + 1);
+                            inner.skip_prune               = true;
+                            auto inner_sig                 = EvaluateBooleanSignature(
+                                *pruned, static_cast< uint32_t >(real_vars.size()), opts.bitwidth
+                            );
+                            auto deeper = Simplify(inner_sig, real_vars, pruned.get(), inner);
+                            if (deeper.has_value()
+                                && deeper->kind == SimplifyOutcome::Kind::kSimplified
+                                && deeper->expr != nullptr)
                             {
-                                deeper->expr = std::move(pd);
+                                bool pruned_d     = false;
+                                bool meaningful_d = false;
+                                if (auto pd = PruneUndemandedBits(
+                                        *deeper->expr, kFull, opts.bitwidth, pruned_d, meaningful_d
+                                    );
+                                    pruned_d && pd != nullptr
+                                    && ExprNodeCount(*pd) < ExprNodeCount(*deeper->expr))
+                                {
+                                    deeper->expr = std::move(pd);
+                                }
+                                if (auto ok = VerifiedOnMask(
+                                        vars, *input_expr, std::move(deeper->expr),
+                                        std::move(deeper->real_vars), kFull, opts.bitwidth
+                                    ))
+                                {
+                                    return Ok< SimplifyOutcome >(std::move(*ok));
+                                }
                             }
-                            if (auto ok = VerifiedOnMask(
-                                    vars, *input_expr, std::move(deeper->expr),
-                                    std::move(deeper->real_vars), kFull, opts.bitwidth
-                                ))
+                            if (real_vars.size() < vars.size() || minimal_cmp || ExprNodeCount(*pruned) <= 8
+                                || ExprNodeCount(*pruned) * 2 <= in_nodes)
                             {
-                                return Ok< SimplifyOutcome >(std::move(*ok));
-                            }
-                        }
-                        if (real_vars.size() < vars.size() || ExprNodeCount(*pruned) <= 8
-                            || ExprNodeCount(*pruned) * 2 <= ExprNodeCount(*input_expr))
-                        {
-                            if (auto ok = VerifiedOnMask(
-                                    vars, *input_expr, std::move(pruned), std::move(real_vars), kFull,
-                                    opts.bitwidth
-                                ))
-                            {
-                                return Ok< SimplifyOutcome >(std::move(*ok));
+                                if (auto ok = VerifiedOnMask(
+                                        vars, *input_expr, std::move(pruned), std::move(real_vars), kFull,
+                                        opts.bitwidth
+                                    ))
+                                {
+                                    return Ok< SimplifyOutcome >(std::move(*ok));
+                                }
                             }
                         }
                     }

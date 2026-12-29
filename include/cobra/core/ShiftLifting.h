@@ -83,4 +83,13 @@ namespace cobra {
         bool *strictly_reduced = nullptr
     );
 
+    // Rewrites ONLY exact, unconditionally equivalent RCR-1 half-adder /
+    // half-subtractor carry-select subexpressions into their comparison-free
+    // bitvector forms (`(a & b) + lshr(a ^ b, 1)`, `lshr(a ^ b, 1) - (~a & b)`,
+    // `(a | b) - lshr(a ^ b, 1)`). Safe to apply prior to algebraic/SMT
+    // equivalence verification because every rewritten subexpression is
+    // bit-for-bit identical on all inputs at `bitwidth`.
+    // Returns nullptr if no RCR-1 subexpression is present.
+    std::unique_ptr< Expr > RewriteExactRcr1(const Expr &expr, uint32_t bitwidth);
+
 } // namespace cobra

@@ -12,6 +12,7 @@
 #include "cobra/core/ExprCost.h"
 #include "cobra/core/ExprTraversal.h"
 #include "cobra/core/RingProof.h"
+#include "cobra/core/ShiftLifting.h"
 #include "cobra/core/SubtermReading.h"
 #include "cobra/core/AffineReading.h"
 #include "cobra/core/ExprUtils.h"
@@ -1165,7 +1166,7 @@ namespace cobra {
                 (uint64_t{ options.boolean_variables } << 0)
                 | (uint64_t{ options.subterm_reading } << 1)
                 | (uint64_t{ options.affine_reading } << 2)
-                | (uint64_t{ cand.node_limit == kBooleanCutLimit } << 3)
+                | (uint64_t{ IsBooleanCutLimit(cand.node_limit) } << 3)
                 | (uint64_t{ cand.comparison_free_only } << 4)
                 | (static_cast< uint64_t >(options.constant_product_reading) << 8)
                 | (static_cast< uint64_t >(options.z3_settings.constant_products) << 12);
@@ -1655,11 +1656,24 @@ namespace cobra {
                 return llvm::any_of(expr.children, [](const auto &child) { return HasVariable(*child); });
             }
 
-            // A condition: a comparison, or the top bit of what a logical shift
-            // reads - the sign bit of a value of `amount + 1` bits, which is how
+            bool HasVariableOutsideComparison(const Expr &expr) {
+                if (IsComparison(expr.kind)) {
+                    return false;
+                }
+                if (expr.kind == Expr::Kind::kVariable) {
+                    return true;
+                }
+                return llvm::any_of(expr.children, [](const auto &child) {
+                    return HasVariableOutsideComparison(*child);
+                });
+            }
+
             // A condition: a comparison, the top bit of a logical shift (`x >> (w - 1)`),
             // or a single extracted bit from a shift (`(x >> k) & 1`). Each is 0 or 1 on
             // every input. One over constants alone is left to constant folding.
+            // Never swallow a compound expression built over an inner comparison (such as
+            // `select(cmp, 2048, 0) >> 11`): recursing exposes `cmp` so the outer shift
+            // and select simplify directly to `cmp` / `cmp ^ 1`.
             bool IsCondition(const Expr &expr, uint32_t bw) {
                 if (!HasVariable(expr)) {
                     return false;
@@ -1670,6 +1684,12 @@ namespace cobra {
                 if (expr.kind == Expr::Kind::kShr && expr.constant_val >= 1
                     && SignificantBits(*expr.children[0], bw) == expr.constant_val + 1)
                 {
+                    if (ContainsComparison(*expr.children[0])
+                        && (expr.constant_val + 1 < bw
+                            || !HasVariableOutsideComparison(*expr.children[0])))
+                    {
+                        return false;
+                    }
                     return true;
                 }
                 if (expr.kind == Expr::Kind::kAnd) {
@@ -1680,6 +1700,12 @@ namespace cobra {
                         if (c.kind == Expr::Kind::kConstant && (c.constant_val & mask) == 1ULL
                             && v.kind == Expr::Kind::kShr && v.constant_val >= 1 && HasVariable(v))
                         {
+                            if (ContainsComparison(*v.children[0])
+                                && (v.constant_val + 1 < bw
+                                    || !HasVariableOutsideComparison(*v.children[0])))
+                            {
+                                return false;
+                            }
                             return true;
                         }
                     }
@@ -1737,6 +1763,25 @@ namespace cobra {
                     }
                     if (const_node != nullptr && val_node != nullptr) {
                         uint64_t eff_mask = const_node->constant_val & mask;
+                        // Identity 3: single-bit shifted extraction `(x >> s) & (1 << b)`
+                        // (`b > 0`, `s + b < bw`) equals `(1 << b) * ((x >> (s + b)) & 1)`,
+                        // exposing the extracted bit as a 0/1 condition for SMT merging.
+                        if (eff_mask > 1 && std::has_single_bit(eff_mask)
+                            && val_node->kind == Expr::Kind::kShr && val_node->children.size() == 1
+                            && HasVariable(*val_node) && !ContainsComparison(*val_node))
+                        {
+                            const uint32_t b = static_cast< uint32_t >(std::countr_zero(eff_mask));
+                            const uint64_t total_shift = val_node->constant_val + b;
+                            if (total_shift < bw) {
+                                auto shifted =
+                                    Expr::LogicalShr(CloneExpr(*val_node->children[0]), total_shift);
+                                std::unique_ptr< Expr > bit_cond =
+                                    (SignificantBits(*val_node->children[0], bw) <= total_shift + 1)
+                                    ? std::move(shifted)
+                                    : Expr::BitwiseAnd(std::move(shifted), Expr::Constant(1));
+                                return Expr::Mul(Expr::Constant(eff_mask), std::move(bit_cond));
+                            }
+                        }
                         // Peel an inner width mask `And(inner, width_mask)` emitted by narrow ops.
                         const Expr *inner = val_node;
                         if (inner->kind == Expr::Kind::kAnd && inner->children.size() == 2) {
@@ -2651,7 +2696,10 @@ namespace cobra {
             const MBACandidate &cand, const CobraPassOptions &options, SolveVerdict &verdict,
             CobraStatistics &stats
         ) {
-            if (cand.node_limit == kBooleanCutLimit) {
+            if (IsBooleanCutLimit(cand.node_limit)
+                && (!cand.comparison_free_only || cand.expr == nullptr
+                    || ContainsComparison(*cand.expr)))
+            {
                 verdict = SolveVerdict::kUnsolved;
                 RejectReason().clear();
 #ifdef COBRA_HAS_Z3
@@ -3300,7 +3348,7 @@ namespace cobra {
                     .verified           = false,
                     .affine_reading     = true });
             }
-            const bool cut = cand.node_limit == kBooleanCutLimit;
+            const bool cut = IsBooleanCutLimit(cand.node_limit);
             // A rewrite of a cut taken for a `select` on a narrow comparison is
             // taken only when it compares nothing (`comparison_free_only`).
             const auto compares_nothing = [&](OutcomeCache::Entry entry) -> OutcomeCache::Entry {
@@ -3945,6 +3993,20 @@ namespace cobra {
                     }
                 }
 
+                // Pre-normalize unconditionally equivalent RCR-1 carry-select subexpressions
+                // before algebraic ring proof / SMT solving: eliminates 64-bit carry `icmp`
+                // timeouts while preserving exact mathematical equivalence on every input.
+                if (ContainsComparison(*original)) {
+                    if (auto norm = RewriteExactRcr1(*original, proof_bw)) {
+                        original = std::move(norm);
+                    }
+                }
+                if (ContainsComparison(*rewritten)) {
+                    if (auto norm = RewriteExactRcr1(*rewritten, proof_bw)) {
+                        rewritten = std::move(norm);
+                    }
+                }
+
                 // Then by algebra, before any solver: a normal form over the ring
                 // settles in microseconds what bit-blasting a multiplier cannot in
                 // seconds (see `ProveEqualByRingNormalForm`). It only ever proves,
@@ -3985,6 +4047,16 @@ namespace cobra {
                         Expr::BitwiseAnd(std::move(proved_ast), Expr::Constant(cand.demanded_mask));
                     z3_expr =
                         Expr::BitwiseAnd(std::move(z3_expr), Expr::Constant(cand.demanded_mask));
+                }
+                if (ContainsComparison(*proved_ast)) {
+                    if (auto norm = RewriteExactRcr1(*proved_ast, proof_bw)) {
+                        proved_ast = std::move(norm);
+                    }
+                }
+                if (ContainsComparison(*z3_expr)) {
+                    if (auto norm = RewriteExactRcr1(*z3_expr, proof_bw)) {
+                        z3_expr = std::move(norm);
+                    }
                 }
                 auto settings = options.z3_settings;
                 settings.timeout_ms *= ProofBudgetScale(cand, options);
@@ -4232,7 +4304,9 @@ namespace cobra {
                 }
                 return other->verified ? other : VerifyCandidateOrOrdinary(cand, *other, *capped, stats, unknown);
             }
-            if (verified != nullptr || !proposal.boolean_reading || cand.node_limit == kBooleanCutLimit) {
+            if (verified != nullptr || !proposal.boolean_reading
+                || IsBooleanCutLimit(cand.node_limit))
+            {
                 return verified;
             }
             auto capped = remaining_options(options);
@@ -8054,7 +8128,7 @@ namespace cobra {
                     return;
                 }
                 const bool boolean_groups =
-                    !tier_b_capped && cand.node_limit == kBooleanCutLimit && options_.affine_reading;
+                    !tier_b_capped && IsBooleanCutLimit(cand.node_limit) && options_.affine_reading;
                 const bool wide_cut_groups = !tier_b_capped
                     && (IsSharedCutLimit(cand.node_limit) || IsDominatingCutLimit(cand.node_limit))
                     && options_.affine_reading;
@@ -8145,7 +8219,10 @@ namespace cobra {
 
                 std::vector< MBACandidate > boolean;
 #ifdef COBRA_HAS_Z3
-                if (!tier_b_capped && full_root && options_.z3_verify) {
+                const bool can_boolean_cut =
+                    full_root || IsDominatingCutLimit(cand.node_limit)
+                    || cand.node_limit == kSharedCutLimit;
+                if (!tier_b_capped && can_boolean_cut && options_.z3_verify) {
                     const bool reads   = options_.boolean_variables && ReadsConditions(cand);
                     const bool selects = !reads && HoldsComparisonLeaf(cand);
                     if (reads || selects) {
@@ -8595,14 +8672,33 @@ namespace cobra {
                 outcome->observed_min_ops.value.load(std::memory_order_relaxed);
             const uint32_t floor_added =
                 outcome->observed_min_added_ops.value.load(std::memory_order_relaxed);
+            // Leaves with known-zero / known-one bits allow `IRReconstructor` to elide
+            // implied `&` / `|` masks that another candidate sharing this cache key
+            // (with unmasked raw leaves) had to emit; discount those elidable masks
+            // before rejecting on the cached floor.
+            uint32_t elidable_masks = 0;
+            for (const LeafBits &lb : cand.leaf_bits) {
+                if (lb.zero != 0) {
+                    ++elidable_masks;
+                }
+                if (lb.one != 0) {
+                    ++elidable_masks;
+                }
+            }
+            const uint32_t adj_floor_ops = floor_ops == UINT32_MAX
+                ? UINT32_MAX
+                : (floor_ops > elidable_masks ? floor_ops - elidable_masks : 0U);
+            const uint32_t adj_floor_added = floor_added == UINT32_MAX
+                ? UINT32_MAX
+                : (floor_added > elidable_masks ? floor_added - elidable_masks : 0U);
             const size_t extra_ops =
                 cand.sum_residual.size() + rebuilt_gep
                 + (cand.slice_extension != SliceExtension::kNone ? 1 : 0)
                 + (cand.slice_width != 0 ? 1 : 0);
 
             if (by_tree) {
-                if (floor_ops != UINT32_MAX
-                    && static_cast< size_t >(floor_ops) + cand.sum_residual.size() + rebuilt_gep >= budget)
+                if (adj_floor_ops != UINT32_MAX
+                    && static_cast< size_t >(adj_floor_ops) + cand.sum_residual.size() + rebuilt_gep >= budget)
                 {
                     ++NumSkippedCost;
                     ++stats.rejected_budget;
@@ -8679,7 +8775,7 @@ namespace cobra {
                 const bool reader_over =
                     for_readers_pre
                     && (extra_ops > 0
-                        || (floor_added != UINT32_MAX && floor_added > 0));
+                        || (adj_floor_added != UINT32_MAX && adj_floor_added > 0));
                 const bool may_defer_shared =
                     !for_readers_pre && pre_recoverable_budget > live_dying.size()
                     && extra_ops + 2 <= pre_recoverable_budget;
@@ -8689,9 +8785,9 @@ namespace cobra {
                         || (extra_ops == live_dying.size()
                             && (extra_ops > 2 || extra_ops + 2 > tree_budget)));
                 bool floor_over = false;
-                if (!for_readers_pre && floor_ops != UINT32_MAX && floor_added != UINT32_MAX) {
-                    const size_t min_tree  = static_cast< size_t >(floor_ops) + extra_ops;
-                    const size_t min_added = static_cast< size_t >(floor_added) + extra_ops;
+                if (!for_readers_pre && adj_floor_ops != UINT32_MAX && adj_floor_added != UINT32_MAX) {
+                    const size_t min_tree  = static_cast< size_t >(adj_floor_ops) + extra_ops;
+                    const size_t min_added = static_cast< size_t >(adj_floor_added) + extra_ops;
                     const bool can_zero_add = min_added == 0;
                     const bool can_strict_shrink = min_added < live_dying.size();
                     const bool can_neutral_collapse =

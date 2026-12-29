@@ -451,33 +451,86 @@ namespace cobra {
             return TwoTermSum{ .a = &l, .b = &r, .is_sub = false };
         }
 
+        bool IsBitwiseNotOf(const Expr &node, const Expr &target, uint32_t bitwidth) {
+            if (node.kind == Expr::Kind::kNot && node.children.size() == 1) {
+                return ExprStructurallyEqual(*node.children[0], target);
+            }
+            if (node.kind == Expr::Kind::kXor && node.children.size() == 2) {
+                const uint64_t all_ones = Bitmask(bitwidth);
+                return (ExprStructurallyEqual(*node.children[0], target)
+                        && IsConstantEqual(*node.children[1], all_ones, bitwidth))
+                    || (ExprStructurallyEqual(*node.children[1], target)
+                        && IsConstantEqual(*node.children[0], all_ones, bitwidth));
+            }
+            return false;
+        }
+
         // Checks whether `cmp` (with optional inversion) equals the overflow carry
-        // of `a + b` (`(a + b) <u a` or `(a + b) <u b`, or `a == -1` when `b == a & 1`)
+        // of `a + b` (`(a + b) <u a`, `(a + b) <u b`, `a >u ~b`, `b >u ~a`,
+        // `a >u ~C`, `!(a <u -C)`, or `a == -1` when `b == a & 1`)
         // or the borrow of `a - b` (`a <u b`).
         bool MatchesHalfAdderCarry(
             const Expr &sum, const TwoTermSum &terms, const Expr &cmp, bool inverted,
             uint32_t bitwidth
         ) {
-            if (inverted) { return false; }
+            const uint64_t full = Bitmask(bitwidth);
             if (terms.is_sub) {
-                return cmp.kind == Expr::Kind::kCmpUlt && cmp.children.size() == 2
+                return !inverted && cmp.kind == Expr::Kind::kCmpUlt && cmp.children.size() == 2
                     && ExprStructurallyEqual(*cmp.children[0], *terms.a)
                     && ExprStructurallyEqual(*cmp.children[1], *terms.b);
             }
             if (cmp.kind == Expr::Kind::kCmpUlt && cmp.children.size() == 2) {
                 const Expr &cl = *cmp.children[0];
                 const Expr &cr = *cmp.children[1];
-                const bool lhs_is_sum = ExprStructurallyEqual(cl, sum)
-                    || (cl.kind == Expr::Kind::kAdd && cl.children.size() == 2
-                        && ExprStructurallyEqual(*cl.children[0], *terms.b)
-                        && ExprStructurallyEqual(*cl.children[1], *terms.a));
-                if (lhs_is_sum
-                    && (ExprStructurallyEqual(cr, *terms.a)
-                        || ExprStructurallyEqual(cr, *terms.b)))
-                {
-                    return true;
+                if (!inverted) {
+                    const bool lhs_is_sum = ExprStructurallyEqual(cl, sum)
+                        || (cl.kind == Expr::Kind::kAdd && cl.children.size() == 2
+                            && ExprStructurallyEqual(*cl.children[0], *terms.b)
+                            && ExprStructurallyEqual(*cl.children[1], *terms.a));
+                    if (lhs_is_sum
+                        && (ExprStructurallyEqual(cr, *terms.a)
+                            || ExprStructurallyEqual(cr, *terms.b)))
+                    {
+                        return true;
+                    }
+                    // `a >u ~b` or `b >u ~a` (overflow of `a + b`).
+                    if ((IsBitwiseNotOf(cl, *terms.b, bitwidth)
+                         && ExprStructurallyEqual(cr, *terms.a))
+                        || (IsBitwiseNotOf(cl, *terms.a, bitwidth)
+                            && ExprStructurallyEqual(cr, *terms.b)))
+                    {
+                        return true;
+                    }
+                    // Constant operand: `a + C` overflows iff `a >u ~C` (i.e. `~C <u a`), for `C != 0`.
+                    for (int side = 0; side < 2; ++side) {
+                        const Expr &c_term = side == 0 ? *terms.b : *terms.a;
+                        const Expr &v_term = side == 0 ? *terms.a : *terms.b;
+                        if (IsConstantSubtree(c_term)) {
+                            const uint64_t cv = EvalConstantExpr(c_term, bitwidth) & full;
+                            if (cv != 0 && IsConstantEqual(cl, (~cv) & full, bitwidth)
+                                && ExprStructurallyEqual(cr, v_term))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    // Inverted: `!(a <u -C)` == `a >=u -C` (overflow of `a + C`, for `C != 0`).
+                    for (int side = 0; side < 2; ++side) {
+                        const Expr &c_term = side == 0 ? *terms.b : *terms.a;
+                        const Expr &v_term = side == 0 ? *terms.a : *terms.b;
+                        if (IsConstantSubtree(c_term)) {
+                            const uint64_t cv = EvalConstantExpr(c_term, bitwidth) & full;
+                            if (cv != 0 && ExprStructurallyEqual(cl, v_term)
+                                && IsConstantEqual(cr, ModNeg(cv, bitwidth), bitwidth))
+                            {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
+            if (inverted) { return false; }
             // Special case: `a + (a & 1)` overflows iff `a == Bitmask(W)`.
             if (cmp.kind == Expr::Kind::kCmpEq && cmp.children.size() == 2) {
                 const auto is_low_bit_of = [&](const Expr &maybe_mask, const Expr &base) {
@@ -493,17 +546,70 @@ namespace cobra {
                     : is_low_bit_of(*terms.a, *terms.b)              ? terms.b
                                                                      : nullptr;
                 if (base != nullptr) {
-                    const uint64_t all_ones = Bitmask(bitwidth);
                     if ((ExprStructurallyEqual(*cmp.children[0], *base)
-                         && IsConstantEqual(*cmp.children[1], all_ones, bitwidth))
+                         && IsConstantEqual(*cmp.children[1], full, bitwidth))
                         || (ExprStructurallyEqual(*cmp.children[1], *base)
-                            && IsConstantEqual(*cmp.children[0], all_ones, bitwidth)))
+                            && IsConstantEqual(*cmp.children[0], full, bitwidth)))
                     {
                         return true;
                     }
                 }
             }
             return false;
+        }
+
+        // Matches the ceiling-average RCR-1 form:
+        // `lshr(a + b + ((a ^ b) & 1), 1)` paired with `!(b <u ~a)` (i.e. `b >=u ~a`),
+        // which equals `(a | b) - lshr(a ^ b, 1)` identically for all `(a, b)`.
+        std::unique_ptr< Expr > MatchCeilAverageExpansion(
+            const Expr &sum, const Expr &cmp, bool inverted, uint32_t bitwidth
+        ) {
+            if (!inverted || cmp.kind != Expr::Kind::kCmpUlt || cmp.children.size() != 2) {
+                return nullptr;
+            }
+            std::vector< LinearTerm > terms;
+            uint64_t constant = 0;
+            CollectLinearTerms(sum, 1, bitwidth, terms, constant);
+            if (constant != 0 || terms.size() != 3) {
+                return nullptr;
+            }
+            for (const auto &t : terms) {
+                if (t.coeff != 1) { return nullptr; }
+            }
+            for (size_t pi = 0; pi < 3; ++pi) {
+                const Expr &par = *terms[pi].expr;
+                if (par.kind != Expr::Kind::kAnd || par.children.size() != 2) { continue; }
+                const Expr *xnode = nullptr;
+                if (IsConstantEqual(*par.children[1], 1, bitwidth)) {
+                    xnode = par.children[0].get();
+                } else if (IsConstantEqual(*par.children[0], 1, bitwidth)) {
+                    xnode = par.children[1].get();
+                }
+                if (xnode == nullptr || xnode->kind != Expr::Kind::kXor || xnode->children.size() != 2) {
+                    continue;
+                }
+                const Expr *a = terms[(pi + 1) % 3].expr;
+                const Expr *b = terms[(pi + 2) % 3].expr;
+                const bool xor_matches =
+                    (ExprStructurallyEqual(*xnode->children[0], *a)
+                     && ExprStructurallyEqual(*xnode->children[1], *b))
+                    || (ExprStructurallyEqual(*xnode->children[0], *b)
+                        && ExprStructurallyEqual(*xnode->children[1], *a));
+                if (!xor_matches) { continue; }
+                const Expr &cl = *cmp.children[0];
+                const Expr &cr = *cmp.children[1];
+                if ((ExprStructurallyEqual(cl, *b) && IsBitwiseNotOf(cr, *a, bitwidth))
+                    || (ExprStructurallyEqual(cl, *a) && IsBitwiseNotOf(cr, *b, bitwidth)))
+                {
+                    return Expr::Add(
+                        Expr::BitwiseOr(CloneExpr(*a), CloneExpr(*b)),
+                        Expr::Negate(Expr::LogicalShr(
+                            Expr::BitwiseXor(CloneExpr(*a), CloneExpr(*b)), 1
+                        ))
+                    );
+                }
+            }
+            return nullptr;
         }
 
         std::unique_ptr< Expr > BuildHalfAdderExpanded(const TwoTermSum &terms) {
@@ -574,8 +680,14 @@ namespace cobra {
                 return ContainsMatchingHalfAdderShift(*node.children[0], cmp, inverted, bitwidth);
             }
             if (node.kind == Expr::Kind::kShr && node.constant_val == 1 && node.children.size() == 1) {
-                if (auto two = MatchTwoTermSum(*node.children[0])) {
-                    return MatchesHalfAdderCarry(*node.children[0], *two, cmp, inverted, bitwidth);
+                if (auto two = MatchTwoTermSum(*node.children[0]);
+                    two.has_value()
+                    && MatchesHalfAdderCarry(*node.children[0], *two, cmp, inverted, bitwidth))
+                {
+                    return true;
+                }
+                if (MatchCeilAverageExpansion(*node.children[0], cmp, inverted, bitwidth) != nullptr) {
+                    return true;
                 }
             }
             return false;
@@ -605,7 +717,7 @@ namespace cobra {
 
         std::unique_ptr< Expr > RewriteShiftIdentitiesRec(
             const Expr &expr, uint64_t demanded, uint32_t bitwidth, bool &changed,
-            bool &strictly_reduced, unsigned depth
+            bool &strictly_reduced, unsigned depth, bool rcr1_only = false
         ) {
             const uint64_t full = Bitmask(bitwidth);
             demanded &= full;
@@ -626,18 +738,30 @@ namespace cobra {
                     {
                         bool inverted = false;
                         if (const Expr *cmp = MatchMsbCarrySelect(ca, bitwidth, inverted)) {
-                            if (auto two = MatchTwoTermSum(*sh.children[0]);
-                                two.has_value()
-                                && SmallNodeCount(*sh.children[0], 64) <= 64
-                                && MatchesHalfAdderCarry(
-                                    *sh.children[0], *two, *cmp, inverted, bitwidth
-                                ))
-                            {
-                                changed = true;
-                                auto expanded = BuildHalfAdderExpanded(*two);
-                                return RewriteShiftIdentitiesRec(
-                                    *expanded, demanded, bitwidth, changed, strictly_reduced, depth + 1
-                                );
+                            if (SmallNodeCount(*sh.children[0], 64) <= 64) {
+                                if (auto ceil_exp = MatchCeilAverageExpansion(
+                                        *sh.children[0], *cmp, inverted, bitwidth
+                                    ))
+                                {
+                                    changed = true;
+                                    return RewriteShiftIdentitiesRec(
+                                        *ceil_exp, demanded, bitwidth, changed, strictly_reduced,
+                                        depth + 1, rcr1_only
+                                    );
+                                }
+                                if (auto two = MatchTwoTermSum(*sh.children[0]);
+                                    two.has_value()
+                                    && MatchesHalfAdderCarry(
+                                        *sh.children[0], *two, *cmp, inverted, bitwidth
+                                    ))
+                                {
+                                    changed = true;
+                                    auto expanded = BuildHalfAdderExpanded(*two);
+                                    return RewriteShiftIdentitiesRec(
+                                        *expanded, demanded, bitwidth, changed, strictly_reduced,
+                                        depth + 1, rcr1_only
+                                    );
+                                }
                             }
                         }
                     }
@@ -686,7 +810,8 @@ namespace cobra {
                             changed = true;
                             auto rebuilt = RebuildAdditive(terms);
                             return RewriteShiftIdentitiesRec(
-                                *rebuilt, demanded, bitwidth, changed, strictly_reduced, depth + 1
+                                *rebuilt, demanded, bitwidth, changed, strictly_reduced, depth + 1,
+                                rcr1_only
                             );
                         }
                     }
@@ -702,19 +827,28 @@ namespace cobra {
                         continue;
                     }
                     const Expr &sum = *terms[i].expr->children[0];
-                    auto two        = MatchTwoTermSum(sum);
-                    if (!two.has_value() || SmallNodeCount(sum, 64) > 64) { continue; }
+                    if (SmallNodeCount(sum, 64) > 64) { continue; }
+                    auto two = MatchTwoTermSum(sum);
                     for (size_t j = 0; j < terms.size(); ++j) {
                         if (i == j || !terms[j].expr) { continue; }
                         bool inv = false;
                         if (const Expr *cmp = MatchMsbCarrySelect(*terms[j].expr, bitwidth, inv);
-                            cmp != nullptr
-                            && MatchesHalfAdderCarry(sum, *two, *cmp, inv, bitwidth))
+                            cmp != nullptr)
                         {
-                            terms[i].expr = BuildHalfAdderExpanded(*two);
-                            terms[j].expr.reset();
-                            local_changed = true;
-                            break;
+                            if (auto ceil_exp = MatchCeilAverageExpansion(sum, *cmp, inv, bitwidth)) {
+                                terms[i].expr = std::move(ceil_exp);
+                                terms[j].expr.reset();
+                                local_changed = true;
+                                break;
+                            }
+                            if (two.has_value()
+                                && MatchesHalfAdderCarry(sum, *two, *cmp, inv, bitwidth))
+                            {
+                                terms[i].expr = BuildHalfAdderExpanded(*two);
+                                terms[j].expr.reset();
+                                local_changed = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -722,7 +856,7 @@ namespace cobra {
                 // 2b. Carry-rounding merge:
                 //     `lshr(((X * 2^s) & (M << s)) + (c * 2^s), s + k) + lshr(X, k)`
                 //     -> `lshr(X + c, k)` when `top_w + k <= bitwidth`.
-                for (size_t i = 0; i < terms.size(); ++i) {
+                for (size_t i = 0; !rcr1_only && i < terms.size(); ++i) {
                     if (!terms[i].expr || terms[i].expr->kind != Expr::Kind::kShr
                         || terms[i].expr->children.size() != 1)
                     {
@@ -816,19 +950,204 @@ namespace cobra {
                     }
                 }
 
+                // 2c. Exact unit-step average identities (valid for ALL `y` at width `W`):
+                //     `((y - 1) >>u 1) + (y >>u 1) == (y - 1) & (y | Bitmask(W - 1))`
+                //       (and `== y - 1` whenever bit `W - 1` is undemanded)
+                //     `((y + 1) >>u 1) + (y >>u 1) == y & ((y + 1) | Bitmask(W - 1))`
+                //       (and `== y` whenever bit `W - 1` is undemanded)
+                for (size_t i = 0; !rcr1_only && i < terms.size(); ++i) {
+                    if (!terms[i].expr || terms[i].expr->kind != Expr::Kind::kShr
+                        || terms[i].expr->constant_val != 1 || terms[i].expr->children.size() != 1)
+                    {
+                        continue;
+                    }
+                    const Expr &inner_i = *terms[i].expr->children[0];
+                    if (inner_i.kind != Expr::Kind::kAdd || inner_i.children.size() != 2) {
+                        continue;
+                    }
+                    const Expr *y_expr = nullptr;
+                    uint64_t delta     = 0;
+                    if (IsConstantSubtree(*inner_i.children[1])) {
+                        y_expr = inner_i.children[0].get();
+                        delta  = EvalConstantExpr(*inner_i.children[1], bitwidth) & full;
+                    } else if (IsConstantSubtree(*inner_i.children[0])) {
+                        y_expr = inner_i.children[1].get();
+                        delta  = EvalConstantExpr(*inner_i.children[0], bitwidth) & full;
+                    }
+                    if (y_expr == nullptr || (delta != full && delta != 1)) { continue; }
+                    for (size_t j = 0; j < terms.size(); ++j) {
+                        if (i == j || !terms[j].expr || terms[j].neg != terms[i].neg
+                            || terms[j].expr->kind != Expr::Kind::kShr
+                            || terms[j].expr->constant_val != 1
+                            || terms[j].expr->children.size() != 1)
+                        {
+                            continue;
+                        }
+                        if (!ExprStructurallyEqual(*terms[j].expr->children[0], *y_expr)) {
+                            continue;
+                        }
+                        const uint64_t low_bits = Bitmask(bitwidth - 1);
+                        if (delta == full) {
+                            auto y_minus_1 = Expr::Add(CloneExpr(*y_expr), Expr::Constant(full));
+                            if ((demanded & msb) == 0) {
+                                terms[j].expr = std::move(y_minus_1);
+                            } else {
+                                terms[j].expr = Expr::BitwiseAnd(
+                                    std::move(y_minus_1),
+                                    Expr::BitwiseOr(CloneExpr(*y_expr), Expr::Constant(low_bits))
+                                );
+                            }
+                        } else {
+                            if ((demanded & msb) == 0) {
+                                terms[j].expr = CloneExpr(*y_expr);
+                            } else {
+                                auto y_plus_1 = Expr::Add(CloneExpr(*y_expr), Expr::Constant(1));
+                                terms[j].expr = Expr::BitwiseAnd(
+                                    CloneExpr(*y_expr),
+                                    Expr::BitwiseOr(std::move(y_plus_1), Expr::Constant(low_bits))
+                                );
+                            }
+                        }
+                        terms[i].expr.reset();
+                        local_changed    = true;
+                        strictly_reduced = true;
+                        break;
+                    }
+                }
+
                 if (local_changed) {
                     changed = true;
                     auto rebuilt = RebuildAdditive(terms);
                     return RewriteShiftIdentitiesRec(
-                        *rebuilt, demanded, bitwidth, changed, strictly_reduced, depth + 1
+                        *rebuilt, demanded, bitwidth, changed, strictly_reduced, depth + 1,
+                        rcr1_only
                     );
                 }
             }
 
-            // 3. Demanded-mask half-adder / half-subtractor expansion:
+            // 3a. Exact low-bit rounding shift identity (all `y`, all `1 <= k < W`, exact
+            //     even on wraparound):
+            //     Let `M = 1 << (k - 1)`. If `rest` has `bit_{k-1}(rest) == bit_{k-1}(base)`:
+            //       `((rest + (base & M)) >>u k) == ((rest + M) >>u k)`
+            //       `((rest - (base & M)) >>u k) == (rest >>u k)`
+            //     And if `bit_{k-1}(rest) == ~bit_{k-1}(base)`:
+            //       `((rest + (base & M)) >>u k) == (rest >>u k)`
+            //       `((rest - (base & M)) >>u k) == ((rest - M) >>u k)`
+            if (!rcr1_only && expr.kind == Expr::Kind::kShr && expr.children.size() == 1
+                && expr.constant_val >= 1 && expr.constant_val < bitwidth
+                && expr.children[0]->kind == Expr::Kind::kAdd)
+            {
+                const auto k            = static_cast< uint32_t >(expr.constant_val);
+                const uint64_t bit_m    = uint64_t{ 1 } << (k - 1);
+                const uint64_t low_k    = Bitmask(k);
+                const uint64_t low_km1  = k > 1 ? Bitmask(k - 1) : 0ULL;
+                std::vector< SignedTerm > sum_terms;
+                FlattenAdditive(*expr.children[0], false, sum_terms);
+                for (size_t i = 0; i < sum_terms.size(); ++i) {
+                    if (!sum_terms[i].expr || sum_terms[i].expr->kind != Expr::Kind::kAnd
+                        || sum_terms[i].expr->children.size() != 2)
+                    {
+                        continue;
+                    }
+                    const Expr *masked_inner = nullptr;
+                    if (IsConstantEqual(*sum_terms[i].expr->children[1], bit_m, bitwidth)) {
+                        masked_inner = sum_terms[i].expr->children[0].get();
+                    } else if (IsConstantEqual(*sum_terms[i].expr->children[0], bit_m, bitwidth)) {
+                        masked_inner = sum_terms[i].expr->children[1].get();
+                    }
+                    if (masked_inner == nullptr) { continue; }
+                    const Expr *base = masked_inner;
+                    bool inner_flip  = false;
+                    if (base->kind == Expr::Kind::kNot && base->children.size() == 1) {
+                        base       = base->children[0].get();
+                        inner_flip = true;
+                    } else if (base->kind == Expr::Kind::kXor && base->children.size() == 2) {
+                        if (IsConstantSubtree(*base->children[1])) {
+                            inner_flip =
+                                ((EvalConstantExpr(*base->children[1], bitwidth) & bit_m) != 0);
+                            base = base->children[0].get();
+                        } else if (IsConstantSubtree(*base->children[0])) {
+                            inner_flip =
+                                ((EvalConstantExpr(*base->children[0], bitwidth) & bit_m) != 0);
+                            base = base->children[1].get();
+                        }
+                    }
+                    // Verify `rest = sum - sum_terms[i]` equals `base + C_rem (mod 2^k)`
+                    // with `(C_rem & Bitmask(k - 1)) == 0`.
+                    std::vector< LinearTerm > rest_lin;
+                    uint64_t rest_const = 0;
+                    for (size_t j = 0; j < sum_terms.size(); ++j) {
+                        if (j == i || !sum_terms[j].expr) { continue; }
+                        CollectLinearTerms(
+                            *sum_terms[j].expr, sum_terms[j].neg ? full : uint64_t{ 1 }, bitwidth,
+                            rest_lin, rest_const
+                        );
+                    }
+                    if ((rest_const & low_km1) != 0) { continue; }
+                    uint64_t base_coeff = 0;
+                    bool other_bad      = false;
+                    for (const auto &lt : rest_lin) {
+                        if (ExprStructurallyEqual(*lt.expr, *base)) {
+                            base_coeff = (base_coeff + lt.coeff) & low_k;
+                        } else if ((lt.coeff & low_k) != 0) {
+                            other_bad = true;
+                            break;
+                        }
+                    }
+                    if (other_bad || base_coeff != 1) { continue; }
+                    const bool rest_flipped = ((rest_const & bit_m) != 0) ^ inner_flip;
+                    const bool is_neg       = sum_terms[i].neg;
+                    uint64_t delta_c        = 0;
+                    if (!is_neg && !rest_flipped) {
+                        delta_c = bit_m;
+                    } else if (is_neg && rest_flipped) {
+                        delta_c = ModNeg(bit_m, bitwidth);
+                    }
+                    // Fold constants inside `sum_terms` cleanly so `(x + C) + 1` -> `x + (C + 1)`.
+                    sum_terms[i].expr.reset();
+                    if (delta_c != 0) {
+                        bool folded_const = false;
+                        for (auto &t : sum_terms) {
+                            if (t.expr && IsConstantSubtree(*t.expr)) {
+                                const uint64_t old_v = EvalConstantExpr(*t.expr, bitwidth) & full;
+                                const uint64_t signed_v = t.neg ? ModNeg(old_v, bitwidth) : old_v;
+                                const uint64_t new_v    = ModAdd(signed_v, delta_c, bitwidth);
+                                t.neg                   = false;
+                                if (new_v == 0) {
+                                    t.expr.reset();
+                                } else {
+                                    t.expr = Expr::Constant(new_v);
+                                }
+                                folded_const = true;
+                                break;
+                            }
+                        }
+                        if (!folded_const) {
+                            sum_terms.push_back(
+                                SignedTerm{ .neg = false, .expr = Expr::Constant(delta_c) }
+                            );
+                        }
+                    }
+                    changed          = true;
+                    strictly_reduced = true;
+                    auto rebuilt_sum = RebuildAdditive(sum_terms);
+                    const uint32_t out_w   = DemandedWidth(demanded, bitwidth);
+                    const uint64_t sum_dem = (out_w + k >= bitwidth)
+                        ? full
+                        : Bitmask(out_w + k);
+                    auto inner_rw = RewriteShiftIdentitiesRec(
+                        *rebuilt_sum, sum_dem, bitwidth, changed, strictly_reduced, depth + 1,
+                        rcr1_only
+                    );
+                    return Expr::LogicalShr(std::move(inner_rw), k);
+                }
+            }
+
+            // 3b. Demanded-mask half-adder / half-subtractor expansion:
             //    when bit `W-1` is NOT demanded at `lshr(a ± b, 1)`, expand directly.
-            if (expr.kind == Expr::Kind::kShr && expr.constant_val == 1 && expr.children.size() == 1
-                && (demanded & msb) == 0 && !HasComparison(*expr.children[0]))
+            if (!rcr1_only && expr.kind == Expr::Kind::kShr && expr.constant_val == 1
+                && expr.children.size() == 1 && (demanded & msb) == 0
+                && !HasComparison(*expr.children[0]))
             {
                 if (auto two = MatchTwoTermSum(*expr.children[0]);
                     two.has_value() && SmallNodeCount(*expr.children[0], 64) <= 64)
@@ -836,7 +1155,8 @@ namespace cobra {
                     changed = true;
                     auto expanded = BuildHalfAdderExpanded(*two);
                     return RewriteShiftIdentitiesRec(
-                        *expanded, demanded, bitwidth, changed, strictly_reduced, depth + 1
+                        *expanded, demanded, bitwidth, changed, strictly_reduced, depth + 1,
+                        rcr1_only
                     );
                 }
             }
@@ -856,8 +1176,8 @@ namespace cobra {
                             dr &= EvalConstantExpr(*expr.children[0], bitwidth) & full;
                         }
                         return Expr::BitwiseAnd(
-                            RewriteShiftIdentitiesRec(*expr.children[0], dl, bitwidth, changed, strictly_reduced, depth + 1),
-                            RewriteShiftIdentitiesRec(*expr.children[1], dr, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], dl, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only),
+                            RewriteShiftIdentitiesRec(*expr.children[1], dr, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
@@ -872,8 +1192,8 @@ namespace cobra {
                             dr &= ~(EvalConstantExpr(*expr.children[0], bitwidth) & full);
                         }
                         return Expr::BitwiseOr(
-                            RewriteShiftIdentitiesRec(*expr.children[0], dl, bitwidth, changed, strictly_reduced, depth + 1),
-                            RewriteShiftIdentitiesRec(*expr.children[1], dr, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], dl, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only),
+                            RewriteShiftIdentitiesRec(*expr.children[1], dr, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
@@ -881,30 +1201,30 @@ namespace cobra {
                 case Expr::Kind::kXor:
                     if (expr.children.size() == 2) {
                         return Expr::BitwiseXor(
-                            RewriteShiftIdentitiesRec(*expr.children[0], demanded, bitwidth, changed, strictly_reduced, depth + 1),
-                            RewriteShiftIdentitiesRec(*expr.children[1], demanded, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], demanded, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only),
+                            RewriteShiftIdentitiesRec(*expr.children[1], demanded, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
                 case Expr::Kind::kNot:
                     if (expr.children.size() == 1) {
                         return Expr::BitwiseNot(
-                            RewriteShiftIdentitiesRec(*expr.children[0], demanded, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], demanded, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
                 case Expr::Kind::kAdd:
                     if (expr.children.size() == 2) {
                         return Expr::Add(
-                            RewriteShiftIdentitiesRec(*expr.children[0], carry_demand, bitwidth, changed, strictly_reduced, depth + 1),
-                            RewriteShiftIdentitiesRec(*expr.children[1], carry_demand, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], carry_demand, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only),
+                            RewriteShiftIdentitiesRec(*expr.children[1], carry_demand, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
                 case Expr::Kind::kNeg:
                     if (expr.children.size() == 1) {
                         return Expr::Negate(
-                            RewriteShiftIdentitiesRec(*expr.children[0], carry_demand, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], carry_demand, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
@@ -924,8 +1244,8 @@ namespace cobra {
                             dr = mul_demand_for(*expr.children[0]);
                         }
                         return Expr::Mul(
-                            RewriteShiftIdentitiesRec(*expr.children[0], dl, bitwidth, changed, strictly_reduced, depth + 1),
-                            RewriteShiftIdentitiesRec(*expr.children[1], dr, bitwidth, changed, strictly_reduced, depth + 1)
+                            RewriteShiftIdentitiesRec(*expr.children[0], dl, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only),
+                            RewriteShiftIdentitiesRec(*expr.children[1], dr, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only)
                         );
                     }
                     break;
@@ -935,7 +1255,7 @@ namespace cobra {
                         const uint64_t k = expr.constant_val;
                         const uint64_t child_d = k >= bitwidth ? 0ULL : ((demanded << k) & full);
                         return Expr::LogicalShr(
-                            RewriteShiftIdentitiesRec(*expr.children[0], child_d, bitwidth, changed, strictly_reduced, depth + 1),
+                            RewriteShiftIdentitiesRec(*expr.children[0], child_d, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only),
                             k
                         );
                     }
@@ -946,7 +1266,7 @@ namespace cobra {
             }
             auto out = CloneNode(expr);
             for (const auto &c : expr.children) {
-                out->children.push_back(RewriteShiftIdentitiesRec(*c, full, bitwidth, changed, strictly_reduced, depth + 1));
+                out->children.push_back(RewriteShiftIdentitiesRec(*c, full, bitwidth, changed, strictly_reduced, depth + 1, rcr1_only));
             }
             return out;
         }
@@ -963,6 +1283,19 @@ namespace cobra {
         auto out     = RewriteShiftIdentitiesRec(expr, demanded_mask, bitwidth, changed, reduced, 0);
         if (!changed || !out || ExprStructurallyEqual(*out, expr)) { return nullptr; }
         if (strictly_reduced != nullptr) { *strictly_reduced = reduced; }
+        return out;
+    }
+
+    std::unique_ptr< Expr > RewriteExactRcr1(const Expr &expr, uint32_t bitwidth) {
+        if (bitwidth < 2 || bitwidth > 64 || !HasComparison(expr) || !HasShiftOverArithmetic(expr)) {
+            return nullptr;
+        }
+        bool changed = false;
+        bool reduced = false;
+        auto out     = RewriteShiftIdentitiesRec(
+            expr, Bitmask(bitwidth), bitwidth, changed, reduced, 0, /*rcr1_only=*/true
+        );
+        if (!changed || !out || ExprStructurallyEqual(*out, expr)) { return nullptr; }
         return out;
     }
 

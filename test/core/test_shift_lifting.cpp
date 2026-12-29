@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <random>
 #include <vector>
 
@@ -419,5 +420,161 @@ TEST(PartitionTranslationTest, LaneWithFoldedConstantsIsTheAndOfItsOperands) {
         const uint64_t kY =
             ((inputs[1] >> 16) ^ 27091 ^ (inputs[2] & 0xFFFF) ^ 25205) & 0xFFFF;
         EXPECT_EQ(EvalOutcome(*result, vars, inputs, 32) & 0xFFFF, kX & kY);
+    }
+}
+
+TEST(ShiftLiftingTest, RewriteExactRcr1HandlesAllCanonicalCarryForms) {
+    // 1) `or(lshr(a + b, 1), -(a + b <u b) & (1<<63))` -> `(a & b) + ((a ^ b) >>u 1)`.
+    auto make_top_select = [](std::unique_ptr< Expr > cond) {
+        return Expr::BitwiseAnd(Expr::Negate(std::move(cond)), Const(uint64_t{ 1 } << 63));
+    };
+    {
+        auto sum   = Expr::Add(Var(0), Var(1));
+        auto carry = Expr::CmpUlt(CloneExpr(*sum), Var(1));
+        auto rcr   = Expr::BitwiseOr(Expr::LogicalShr(std::move(sum), 1), make_top_select(std::move(carry)));
+        auto rw    = RewriteExactRcr1(*rcr, 64);
+        ASSERT_NE(rw, nullptr);
+        EXPECT_FALSE(ContainsComparison(*rw));
+        std::mt19937_64 rng(101);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(Eval(*rw, in, 64), Eval(*rcr, in, 64));
+        }
+    }
+    // 2) Canonical `a >u ~C` (written `~C <u a`) with constant `C = 12345`.
+    {
+        const uint64_t C = 12345;
+        auto sum   = Expr::Add(Var(0), Const(C));
+        auto carry = Expr::CmpUlt(Const(~C), Var(0));
+        auto rcr   = Expr::BitwiseOr(Expr::LogicalShr(std::move(sum), 1), make_top_select(std::move(carry)));
+        auto rw    = RewriteExactRcr1(*rcr, 64);
+        ASSERT_NE(rw, nullptr);
+        EXPECT_FALSE(ContainsComparison(*rw));
+        std::mt19937_64 rng(102);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 64);
+            EXPECT_EQ(Eval(*rw, in, 64), Eval(*rcr, in, 64));
+        }
+        // Boundary inputs around ~C.
+        for (uint64_t v : { uint64_t{ 0 }, ~C - 1, ~C, ~C + 1, UINT64_MAX }) {
+            EXPECT_EQ(Eval(*rw, { v }, 64), Eval(*rcr, { v }, 64));
+        }
+    }
+    // 3) Ceil-average expansion: `or(lshr(a + b + ((a^b)&1), 1), -(~(b <u ~a)) & (1<<63))`
+    // -> `(a | b) - lshr(a ^ b, 1)`.
+    {
+        auto xorb  = Expr::BitwiseXor(Var(0), Var(1));
+        auto sum   = Expr::Add(Expr::Add(Var(0), Var(1)), Expr::BitwiseAnd(std::move(xorb), Const(1)));
+        auto carry = Expr::BitwiseXor(Expr::CmpUlt(Var(1), Expr::BitwiseNot(Var(0))), Const(1));
+        auto rcr   = Expr::BitwiseOr(Expr::LogicalShr(std::move(sum), 1), make_top_select(std::move(carry)));
+        auto rw    = RewriteExactRcr1(*rcr, 64);
+        ASSERT_NE(rw, nullptr);
+        EXPECT_FALSE(ContainsComparison(*rw));
+        std::mt19937_64 rng(103);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(Eval(*rw, in, 64), Eval(*rcr, in, 64));
+        }
+    }
+}
+
+TEST(ShiftLiftingTest, LowBitRoundingShiftAndUnitStepAverage) {
+    // Low-bit rounding shift: `((x + 59378) + (x & 1)) >>u 1 == (x + 59379) >>u 1`.
+    {
+        const std::vector< std::string > vars = { "x" };
+        auto expr = Expr::LogicalShr(
+            Expr::Add(Expr::Add(Var(0), Const(59378)), Expr::BitwiseAnd(Var(0), Const(1))), 1
+        );
+        auto rw = RewriteShiftIdentities(*expr, 1, 64);
+        ASSERT_NE(rw, nullptr);
+        EXPECT_FALSE(ContainsType(*rw, Expr::Kind::kAnd));
+        std::mt19937_64 rng(201);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 64);
+            EXPECT_EQ(Eval(*rw, in, 64), Eval(*expr, in, 64));
+        }
+        // Negative: when constant parity is odd (`59379`), `((x + 59379) + (x & 1)) >>u 1`
+        // equals `(x + 59380) >>u 1`? No! For x=0: (59379+0)>>1=29689, (59380)>>1=29690!
+        // Verify sound rewrite (either null or exact match on all inputs).
+        auto expr_odd = Expr::LogicalShr(
+            Expr::Add(Expr::Add(Var(0), Const(59379)), Expr::BitwiseAnd(Var(0), Const(1))), 1
+        );
+        if (auto rw_odd = RewriteShiftIdentities(*expr_odd, 1, 64)) {
+            for (uint64_t v = 0; v < 64; ++v) {
+                EXPECT_EQ(Eval(*rw_odd, { v }, 64), Eval(*expr_odd, { v }, 64));
+            }
+        }
+    }
+    // Unit-step average: `((y - 1) >>u 1) + (y >>u 1)` == `y - 1` below MSB, and exact at full width.
+    {
+        auto expr = Expr::Add(
+            Expr::LogicalShr(Expr::Add(Var(0), Const(Bitmask(32))), 1),
+            Expr::LogicalShr(Var(0), 1)
+        );
+        auto rw_masked = RewriteShiftIdentities(*expr, 0x7FFFFFFF, 32);
+        ASSERT_NE(rw_masked, nullptr);
+        EXPECT_FALSE(ContainsType(*rw_masked, Expr::Kind::kShr));
+        auto rw_full = RewriteShiftIdentities(*expr, Bitmask(32), 32);
+        ASSERT_NE(rw_full, nullptr);
+        EXPECT_FALSE(ContainsType(*rw_full, Expr::Kind::kShr));
+        for (uint64_t v : { uint64_t{ 0 }, uint64_t{ 1 }, uint64_t{ 2 },
+                            uint64_t{ 0x7FFFFFFF }, uint64_t{ 0x80000000 },
+                            uint64_t{ 0xFFFFFFFF } }) {
+            EXPECT_EQ(Eval(*rw_masked, { v }, 32) & 0x7FFFFFFF, Eval(*expr, { v }, 32) & 0x7FFFFFFF);
+            EXPECT_EQ(Eval(*rw_full, { v }, 32), Eval(*expr, { v }, 32));
+        }
+    }
+}
+
+TEST(ShiftLiftingTest, AdjacentBitXorCarryAndScaledSub) {
+    // `(((x - 32) >>u 7) ^ ((x - 32) >>u 6))` under demanded mask 1 -> `((x + 32) >>u 7)`.
+    {
+        const std::vector< std::string > vars = { "x" };
+        auto base = Expr::Add(Var(0), Const(0ULL - 32ULL));
+        auto expr = Expr::BitwiseXor(
+            Expr::LogicalShr(CloneExpr(*base), 7), Expr::LogicalShr(std::move(base), 6)
+        );
+        auto sig = EvaluateBooleanSignature(*expr, 1, 64);
+        auto res = Simplify(sig, vars, expr.get(), MaskedOptions(64, 1));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kXor));
+        std::mt19937_64 rng(301);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 64);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 64) & 1, Eval(*expr, in, 64) & 1);
+        }
+        // Negative: under mask 3 (2 bits), bit 1 is NOT `(x + 32) >> 7`, so result must still agree on mask 3.
+        auto res2 = Simplify(sig, vars, expr.get(), MaskedOptions(64, 3));
+        ASSERT_TRUE(res2.has_value());
+        if (res2->kind == SimplifyOutcome::Kind::kSimplified) {
+            for (int i = 0; i < 256; ++i) {
+                const auto in = RandomInputs(rng, 1, 64);
+                EXPECT_EQ(EvalOutcome(*res2, vars, in, 64) & 3, Eval(*expr, in, 64) & 3);
+            }
+        }
+    }
+    // Deep unshared diamond tree must not trigger exponential recursion in `SolveUnderDemandedMask`.
+    {
+        const std::vector< std::string > vars = { "x", "y" };
+        auto e = Expr::BitwiseXor(Var(0), Var(1));
+        for (int level = 0; level < 11; ++level) {
+            auto shifted = Expr::LogicalShr(CloneExpr(*e), 1);
+            e = Expr::Add(std::move(e), std::move(shifted));
+        }
+        auto count_nodes = [](const auto &self, const Expr &n) -> size_t {
+            size_t total = 1;
+            for (const auto &ch : n.children) { total += self(self, *ch); }
+            return total;
+        };
+        EXPECT_GT(count_nodes(count_nodes, *e), 2000U);
+        auto sig = EvaluateBooleanSignature(*e, 2, 64);
+        const auto start = std::chrono::steady_clock::now();
+        auto res = Simplify(sig, vars, e.get(), MaskedOptions(64, 0xFF));
+        const auto elapsed_ms = std::chrono::duration_cast< std::chrono::milliseconds >(
+            std::chrono::steady_clock::now() - start
+        ).count();
+        ASSERT_TRUE(res.has_value());
+        EXPECT_LT(elapsed_ms, 500) << "Deep tree took " << elapsed_ms << "ms";
     }
 }

@@ -76,6 +76,12 @@ namespace cobra {
         // root of its own only where nothing else reads it; held in the tree of
         // the shift's reader, its narrower reading is this one. Off by default.
         bool read_shifted_operand = false;
+
+        // Internal recursion guards for demanded-mask / shift-identity / pruning
+        // re-entry inside `Orchestrator.cpp` (prevents exponential binary splits).
+        uint8_t demanded_recursion_depth = 0;
+        bool skip_prune                  = false;
+        bool skip_shift_identities       = false;
     };
 
     Result< SimplifyOutcome > Simplify(

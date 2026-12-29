@@ -1600,6 +1600,60 @@ namespace cobra {
             const uint64_t start_dem =
                 (root_demanded & value_mask(root)) == 0 ? value_mask(root) : (root_demanded & value_mask(root));
 
+            // True when integer value `v` (of width `2 <= iw <= 64`) can be proved
+            // never to equal `INT_MIN` (`1 << (iw - 1)`).
+            const auto cannot_be_signed_min = [](const llvm::Value *v, const llvm::DataLayout &dl) -> bool {
+                if (v == nullptr || !v->getType()->isIntegerTy()) {
+                    return false;
+                }
+                const uint32_t w = v->getType()->getIntegerBitWidth();
+                if (w < 2 || w > 64) {
+                    return false;
+                }
+                if (llvm::ComputeNumSignBits(const_cast< llvm::Value * >(v), dl) >= 2) {
+                    return true;
+                }
+                const llvm::KnownBits kb = llvm::computeKnownBits(v, dl);
+                if (kb.isNonNegative() || kb.One.trunc(w - 1).getBoolValue()) {
+                    return true;
+                }
+                // Check `trunc(or(select(c, C1, C2), Y))` / `or(select(c, C1, C2), Y)`
+                // where `Y` has top 2 bits zero and both `C1`, `C2` have equal top 2 bits
+                // (standard lowered `ashr`), so `bit_{w-1}(v) == bit_{w-2}(v)` always.
+                const llvm::Value *cur = v;
+                if (const auto *tr = llvm::dyn_cast< llvm::TruncInst >(cur)) {
+                    cur = tr->getOperand(0);
+                }
+                if (const auto *bo = llvm::dyn_cast< llvm::BinaryOperator >(cur);
+                    bo != nullptr && bo->getOpcode() == llvm::Instruction::Or)
+                {
+                    const uint64_t top2_mask = (uint64_t{ 3 } << (w - 2));
+                    for (unsigned side = 0; side < 2; ++side) {
+                        const auto *sel = llvm::dyn_cast< llvm::SelectInst >(bo->getOperand(side));
+                        const llvm::Value *other = bo->getOperand(1 - side);
+                        if (sel == nullptr) {
+                            continue;
+                        }
+                        const auto *ct = llvm::dyn_cast< llvm::ConstantInt >(sel->getTrueValue());
+                        const auto *cf = llvm::dyn_cast< llvm::ConstantInt >(sel->getFalseValue());
+                        if (ct == nullptr || cf == nullptr) {
+                            continue;
+                        }
+                        const uint64_t tv = LowWord(ct) & top2_mask;
+                        const uint64_t fv = LowWord(cf) & top2_mask;
+                        if ((tv != 0 && tv != top2_mask) || (fv != 0 && fv != top2_mask)) {
+                            continue;
+                        }
+                        const llvm::KnownBits okb = llvm::computeKnownBits(other, dl);
+                        const uint32_t ow         = other->getType()->getIntegerBitWidth();
+                        if (ow >= w && okb.Zero.extractBits(2, w - 2).isAllOnes()) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+
             // Exact constant value of `inst` on demanded bits `dem`, when none of
             // its non-constant operands can affect any bit in `dem`.
             const auto constant_on_demand =
@@ -1674,6 +1728,30 @@ namespace cobra {
                             }
                         }
                         return std::nullopt;
+                    case llvm::Instruction::Sub: {
+                        // `bit_{w-1}(smax(X, 0) - X)` is `1` iff `X == INT_MIN`; when `X`
+                        // is provably never `INT_MIN`, the sign bit of `smax(X, 0) - X` is 0.
+                        if (iw >= 2 && dem == (uint64_t{ 1 } << (iw - 1))) {
+                            if (const auto *mm = MinMaxOf(inst->getOperand(0));
+                                mm != nullptr && mm->getIntrinsicID() == llvm::Intrinsic::smax)
+                            {
+                                const llvm::Value *x = inst->getOperand(1);
+                                const llvm::Value *a0 = mm->getArgOperand(0);
+                                const llvm::Value *a1 = mm->getArgOperand(1);
+                                const bool matches =
+                                    (a0 == x && llvm::isa< llvm::ConstantInt >(a1)
+                                     && llvm::cast< llvm::ConstantInt >(a1)->isZero())
+                                    || (a1 == x && llvm::isa< llvm::ConstantInt >(a0)
+                                        && llvm::cast< llvm::ConstantInt >(a0)->isZero());
+                                if (matches && inst->getModule() != nullptr
+                                    && cannot_be_signed_min(x, inst->getModule()->getDataLayout()))
+                                {
+                                    return uint64_t{ 0 };
+                                }
+                            }
+                        }
+                        return std::nullopt;
+                    }
                     case llvm::Instruction::Select:
                         if (const auto *ct = llvm::dyn_cast< llvm::ConstantInt >(inst->getOperand(1));
                             ct != nullptr)
@@ -2089,6 +2167,38 @@ namespace cobra {
                             enqueue(inst->getOperand(1), kReadsBitwise, eff_dem);
                             enqueue(inst->getOperand(2), kReadsBitwise, eff_dem);
                             break;
+                        case llvm::Instruction::ICmp: {
+                            const auto *cmp = llvm::cast< llvm::ICmpInst >(inst);
+                            llvm::Value *var_op = nullptr;
+                            const llvm::ConstantInt *c_op = nullptr;
+                            auto pred = cmp->getPredicate();
+                            if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(cmp->getOperand(1))) {
+                                var_op = cmp->getOperand(0);
+                                c_op   = ci;
+                            } else if (const auto *ci = llvm::dyn_cast< llvm::ConstantInt >(cmp->getOperand(0))) {
+                                var_op = cmp->getOperand(1);
+                                c_op   = ci;
+                                pred   = llvm::CmpInst::getSwappedPredicate(pred);
+                            }
+                            if (var_op != nullptr && c_op != nullptr && var_op->getType()->isIntegerTy()
+                                && var_op->getType()->getIntegerBitWidth() <= 64)
+                            {
+                                const uint32_t xw = var_op->getType()->getIntegerBitWidth();
+                                const bool is_sign_test =
+                                    ((pred == llvm::CmpInst::ICMP_SLT || pred == llvm::CmpInst::ICMP_SGE)
+                                     && c_op->isZero())
+                                    || ((pred == llvm::CmpInst::ICMP_SGT || pred == llvm::CmpInst::ICMP_SLE)
+                                        && c_op->isMinusOne());
+                                if (is_sign_test) {
+                                    enqueue(var_op, kReadsBitwise, uint64_t{ 1 } << (xw - 1));
+                                    break;
+                                }
+                            }
+                            for (auto &op : inst->operands()) {
+                                enqueue(op.get(), kReadsBitwise, value_mask(op.get()));
+                            }
+                            break;
+                        }
                         default:
                             for (auto &op : inst->operands()) {
                                 enqueue(op.get(), kReadsBitwise, value_mask(op.get()));
@@ -3031,7 +3141,9 @@ namespace cobra {
         // could use, and building it is what runs out of memory; the
         // candidate then carries no Expr, like one holding a select, and only
         // its signature is worked on.
-        constexpr size_t kMaxExprNodes = 4096;
+        // Maximum expression-builder visits/nodes per candidate (prevents DAG-to-tree
+        // blowup from producing multi-thousand-node Expr trees).
+        constexpr size_t kMaxExprNodes = 2048;
 
         // A copy of `expr` charged to `budget`, or nothing when the budget
         // cannot pay for it. Lowering a `select`, a minimum or maximum, or a
@@ -3677,6 +3789,191 @@ namespace cobra {
                     return nullptr;
                 }
                 return mask_to_width(Expr::Add(std::move(below), std::move(index)));
+            }
+
+            // Normalize exact RCR-1 half-adder / half-subtractor carry-select idioms at
+            // IR lowering time:
+            //   `lshr(add(a, b), 1) {|,^,+} select(carry(a, b), MSB, 0)`
+            //     == `(a & b) + lshr(a ^ b, 1)`
+            //   `lshr(sub(a, b), 1) {|,^,+} select(borrow(a, b), MSB, 0)`
+            //     == `lshr(a ^ b, 1) - (~a & b)`
+            // Eliminates 64-bit `icmp`/`select` duplication on construction and avoids
+            // SMT solver timeouts on RCR-1 trees.
+            if (inst->getOpcode() == llvm::Instruction::Or
+                || inst->getOpcode() == llvm::Instruction::Xor
+                || inst->getOpcode() == llvm::Instruction::Add)
+            {
+                const uint32_t op_w = inst->getType()->getIntegerBitWidth();
+                if (op_w >= 2 && op_w <= tree_width) {
+                    const uint64_t op_msb  = uint64_t{ 1 } << (op_w - 1);
+                    const uint64_t op_mask = Bitmask(op_w);
+                    auto match_carry_cond = [&](llvm::Value *carry_v)
+                        -> std::pair< const llvm::ICmpInst *, bool > {
+                        auto *ci_inst = llvm::dyn_cast< llvm::Instruction >(carry_v);
+                        if (ci_inst == nullptr || !tree_set.contains(ci_inst)
+                            || phi_redirects.contains(ci_inst))
+                        {
+                            return { nullptr, false };
+                        }
+                        if (auto *sel = llvm::dyn_cast< llvm::SelectInst >(ci_inst)) {
+                            auto *ct = llvm::dyn_cast< llvm::ConstantInt >(sel->getTrueValue());
+                            auto *cf = llvm::dyn_cast< llvm::ConstantInt >(sel->getFalseValue());
+                            auto *ic = llvm::dyn_cast< llvm::ICmpInst >(sel->getCondition());
+                            if (ct != nullptr && cf != nullptr && ic != nullptr
+                                && tree_set.contains(ic) && !phi_redirects.contains(ic))
+                            {
+                                const uint64_t tv = LowWord(ct) & op_mask;
+                                const uint64_t fv = LowWord(cf) & op_mask;
+                                if (tv == op_msb && fv == 0) { return { ic, false }; }
+                                if (tv == 0 && fv == op_msb) { return { ic, true }; }
+                            }
+                        } else if (ci_inst->getOpcode() == llvm::Instruction::Shl) {
+                            if (auto *sh_c = llvm::dyn_cast< llvm::ConstantInt >(ci_inst->getOperand(1));
+                                sh_c != nullptr && sh_c->getValue().getLimitedValue(64) == op_w - 1)
+                            {
+                                if (auto *zext = llvm::dyn_cast< llvm::ZExtInst >(ci_inst->getOperand(0));
+                                    zext != nullptr && tree_set.contains(zext)
+                                    && !phi_redirects.contains(zext))
+                                {
+                                    if (auto *ic = llvm::dyn_cast< llvm::ICmpInst >(zext->getOperand(0));
+                                        ic != nullptr && tree_set.contains(ic)
+                                        && !phi_redirects.contains(ic))
+                                    {
+                                        return { ic, false };
+                                    }
+                                }
+                            }
+                        }
+                        return { nullptr, false };
+                    };
+                    auto is_not_of_val = [&](llvm::Value *n, llvm::Value *target) -> bool {
+                        auto *bo = llvm::dyn_cast< llvm::BinaryOperator >(n);
+                        if (bo == nullptr || bo->getOpcode() != llvm::Instruction::Xor) {
+                            return false;
+                        }
+                        auto *c0 = llvm::dyn_cast< llvm::ConstantInt >(bo->getOperand(0));
+                        auto *c1 = llvm::dyn_cast< llvm::ConstantInt >(bo->getOperand(1));
+                        return (c1 != nullptr && c1->isAllOnesValue() && bo->getOperand(0) == target)
+                            || (c0 != nullptr && c0->isAllOnesValue() && bo->getOperand(1) == target);
+                    };
+                    for (unsigned side = 0; side < 2; ++side) {
+                        auto *sh = llvm::dyn_cast< llvm::BinaryOperator >(inst->getOperand(side));
+                        if (sh == nullptr || sh->getOpcode() != llvm::Instruction::LShr
+                            || !tree_set.contains(sh) || phi_redirects.contains(sh))
+                        {
+                            continue;
+                        }
+                        auto *sh_c = llvm::dyn_cast< llvm::ConstantInt >(sh->getOperand(1));
+                        if (sh_c == nullptr || sh_c->getValue().getLimitedValue(64) != 1) {
+                            continue;
+                        }
+                        auto *sum = llvm::dyn_cast< llvm::BinaryOperator >(sh->getOperand(0));
+                        if (sum == nullptr
+                            || (sum->getOpcode() != llvm::Instruction::Add
+                                && sum->getOpcode() != llvm::Instruction::Sub)
+                            || !tree_set.contains(sum) || phi_redirects.contains(sum)
+                            || sum->getType()->getIntegerBitWidth() != op_w)
+                        {
+                            continue;
+                        }
+                        auto [ic, inv] = match_carry_cond(inst->getOperand(1 - side));
+                        if (ic == nullptr || !ic->getOperand(0)->getType()->isIntegerTy(op_w)) {
+                            continue;
+                        }
+                        auto pred = inv ? llvm::CmpInst::getInversePredicate(ic->getPredicate())
+                                        : ic->getPredicate();
+                        llvm::Value *cl = ic->getOperand(0);
+                        llvm::Value *cr = ic->getOperand(1);
+                        if (pred == llvm::CmpInst::ICMP_UGT) {
+                            pred = llvm::CmpInst::ICMP_ULT;
+                            std::swap(cl, cr);
+                        } else if (pred == llvm::CmpInst::ICMP_ULE) {
+                            pred = llvm::CmpInst::ICMP_UGE;
+                            std::swap(cl, cr);
+                        }
+                        llvm::Value *a = sum->getOperand(0);
+                        llvm::Value *b = sum->getOperand(1);
+                        bool matched = false;
+                        if (sum->getOpcode() == llvm::Instruction::Add) {
+                            if (pred == llvm::CmpInst::ICMP_ULT) {
+                                if ((cl == sum && (cr == a || cr == b))
+                                    || (is_not_of_val(cl, b) && cr == a)
+                                    || (is_not_of_val(cl, a) && cr == b))
+                                {
+                                    matched = true;
+                                } else {
+                                    for (int s2 = 0; s2 < 2; ++s2) {
+                                        auto *cv_i = llvm::dyn_cast< llvm::ConstantInt >(s2 == 0 ? b : a);
+                                        llvm::Value *vv = s2 == 0 ? a : b;
+                                        auto *cl_i = llvm::dyn_cast< llvm::ConstantInt >(cl);
+                                        if (cv_i != nullptr && cl_i != nullptr && cr == vv) {
+                                            const uint64_t cv = LowWord(cv_i) & op_mask;
+                                            if (cv != 0 && (LowWord(cl_i) & op_mask) == ((~cv) & op_mask)) {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (pred == llvm::CmpInst::ICMP_UGE) {
+                                for (int s2 = 0; s2 < 2; ++s2) {
+                                    auto *cv_i = llvm::dyn_cast< llvm::ConstantInt >(s2 == 0 ? b : a);
+                                    llvm::Value *vv = s2 == 0 ? a : b;
+                                    auto *cr_i = llvm::dyn_cast< llvm::ConstantInt >(cr);
+                                    if (cv_i != nullptr && cr_i != nullptr && cl == vv) {
+                                        const uint64_t cv = LowWord(cv_i) & op_mask;
+                                        if (cv != 0 && (LowWord(cr_i) & op_mask) == ((~cv + 1) & op_mask)) {
+                                            matched = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (matched) {
+                                auto ae = BuildExprFromIRImpl(
+                                    a, leaves, tree_set, mask, phi_redirects, in_progress, budget, leaf_bits
+                                );
+                                auto be = BuildExprFromIRImpl(
+                                    b, leaves, tree_set, mask, phi_redirects, in_progress, budget, leaf_bits
+                                );
+                                if (ae == nullptr || be == nullptr) {
+                                    return nullptr;
+                                }
+                                auto xr = Expr::LogicalShr(
+                                    Expr::BitwiseXor(CloneExpr(*ae), CloneExpr(*be)), 1
+                                );
+                                return mask_to_width(
+                                    Expr::Add(Expr::BitwiseAnd(std::move(ae), std::move(be)), std::move(xr))
+                                );
+                            }
+                        } else {
+                            // `sub(a, b)` borrow: `a <u b` (normalized from `ugt` too).
+                            if (pred == llvm::CmpInst::ICMP_ULT && cl == a && cr == b) {
+                                auto ae = BuildExprFromIRImpl(
+                                    a, leaves, tree_set, mask, phi_redirects, in_progress, budget, leaf_bits
+                                );
+                                auto be = BuildExprFromIRImpl(
+                                    b, leaves, tree_set, mask, phi_redirects, in_progress, budget, leaf_bits
+                                );
+                                if (ae == nullptr || be == nullptr) {
+                                    return nullptr;
+                                }
+                                auto xr = Expr::LogicalShr(
+                                    Expr::BitwiseXor(CloneExpr(*ae), CloneExpr(*be)), 1
+                                );
+                                auto not_a = op_w == tree_width
+                                    ? Expr::BitwiseNot(std::move(ae))
+                                    : Expr::BitwiseXor(std::move(ae), Expr::Constant(op_mask));
+                                return mask_to_width(
+                                    Expr::Add(
+                                        std::move(xr),
+                                        Expr::Negate(Expr::BitwiseAnd(std::move(not_a), std::move(be)))
+                                    )
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
             // Binary operations
@@ -4530,7 +4827,9 @@ namespace cobra {
                         return bits.Informative();
                     })
                 );
-                if (tree_insts.size() + informative_leaves < min_ast_size) {
+                if (!(leaves.empty() && !phi_redirects.empty())
+                    && tree_insts.size() + informative_leaves < min_ast_size)
+                {
                     DeclinedRoot(inst, "smaller than min_ast_size", tree_insts.size(), leaves.size());
                     continue;
                 }
@@ -5310,7 +5609,7 @@ namespace cobra {
         std::vector< MBACandidate > candidates;
         const bool wide_cut =
             IsSharedCutLimit(cand.node_limit) || IsDominatingCutLimit(cand.node_limit);
-        const bool boolean_cut = cand.node_limit == kBooleanCutLimit;
+        const bool boolean_cut = IsBooleanCutLimit(cand.node_limit);
         const bool int_gep =
             ByteGepOf(cand.root) != nullptr && ByteGepIntBase(ByteGepOf(cand.root)) != nullptr;
         const uint32_t root_bw =
@@ -5359,7 +5658,7 @@ namespace cobra {
         MbaCostModel cost_model, uint32_t max_tree_nodes, const DemandedMaskFn &demanded
     ) {
         std::vector< MBACandidate > candidates;
-        const bool boolean = cand.node_limit == kBooleanCutLimit;
+        const bool boolean = IsBooleanCutLimit(cand.node_limit);
         const bool wide_cut =
             IsSharedCutLimit(cand.node_limit) || IsDominatingCutLimit(cand.node_limit);
         const bool int_gep =
@@ -5616,16 +5915,39 @@ namespace cobra {
         const DemandedMaskFn &demanded
     ) {
         std::vector< MBACandidate > candidates;
-        if (cand.root == nullptr || cand.node_limit != 0) {
+        if (cand.root == nullptr) {
             return candidates;
+        }
+        SharedCut cut;
+        const SharedCut *cut_ptr = nullptr;
+        if (cand.node_limit != 0) {
+            if (IsDominatingCutLimit(cand.node_limit)) {
+                cut.node_limit = CutBooleanNodeLimit(kDominatingCutLimit - cand.node_limit);
+            } else if (cand.node_limit == kSharedCutLimit) {
+                cut.node_limit = CutBooleanNodeLimit(kMaxDominatingCuts);
+            } else {
+                return candidates;
+            }
+            for (llvm::Value *leaf : cand.leaf_values) {
+                if (llvm::isa< llvm::ICmpInst >(leaf)) {
+                    continue;
+                }
+                if (const auto *sel = llvm::dyn_cast< llvm::SelectInst >(leaf);
+                    sel != nullptr && llvm::isa< llvm::ICmpInst >(sel->getCondition()))
+                {
+                    continue;
+                }
+                cut.opaque.insert(leaf);
+            }
+            cut_ptr = &cut;
         }
         BuildCandidates(
             { cand.root }, min_ast_size, max_vars, cost_model, options_tag, candidates, 0,
-            /*cut_arith_under_bitwise=*/false, max_tree_nodes, demanded, nullptr, nullptr, nullptr,
+            /*cut_arith_under_bitwise=*/false, max_tree_nodes, demanded, cut_ptr, nullptr, nullptr,
             /*boolean_cut=*/true, NarrowReading::kUnsigned
         );
         // Drop the boolean cut when it pulled in zero new narrow comparisons and
-        // produced the exact same tree/expression as the full root that just ran.
+        // produced the exact same tree/expression as the candidate that just ran.
         if (!candidates.empty() && cand.expr != nullptr && candidates.front().expr != nullptr
             && candidates.front().tree_size == cand.tree_size
             && candidates.front().var_names.size() == cand.var_names.size()
@@ -5642,12 +5964,35 @@ namespace cobra {
         const DemandedMaskFn &demanded
     ) {
         std::vector< MBACandidate > candidates;
-        if (cand.root == nullptr || cand.node_limit != 0) {
+        if (cand.root == nullptr) {
             return candidates;
+        }
+        SharedCut cut;
+        const SharedCut *cut_ptr = nullptr;
+        if (cand.node_limit != 0) {
+            if (IsDominatingCutLimit(cand.node_limit)) {
+                cut.node_limit = CutBooleanNodeLimit(kDominatingCutLimit - cand.node_limit);
+            } else if (cand.node_limit == kSharedCutLimit) {
+                cut.node_limit = CutBooleanNodeLimit(kMaxDominatingCuts);
+            } else {
+                return candidates;
+            }
+            for (llvm::Value *leaf : cand.leaf_values) {
+                if (llvm::isa< llvm::ICmpInst >(leaf)) {
+                    continue;
+                }
+                if (const auto *sel = llvm::dyn_cast< llvm::SelectInst >(leaf);
+                    sel != nullptr && llvm::isa< llvm::ICmpInst >(sel->getCondition()))
+                {
+                    continue;
+                }
+                cut.opaque.insert(leaf);
+            }
+            cut_ptr = &cut;
         }
         BuildCandidates(
             { cand.root }, min_ast_size, max_vars, cost_model, options_tag, candidates, 0,
-            /*cut_arith_under_bitwise=*/false, max_tree_nodes, demanded, nullptr, nullptr, nullptr,
+            /*cut_arith_under_bitwise=*/false, max_tree_nodes, demanded, cut_ptr, nullptr, nullptr,
             /*boolean_cut=*/true, NarrowReading::kSigned
         );
         return candidates;

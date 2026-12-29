@@ -31,9 +31,7 @@ entry:
 ; CHECK-LABEL: @narrow_signed_fshl_sext(
 ; CHECK-NOT: llvm.fshl
 ; CHECK-NOT: select
-; CHECK: zext i32 %x to i64
-; CHECK: xor i64 {{.*}}, 2147483648
-; CHECK: add i64 {{.*}}, -2147483648
+; CHECK: sext i32 %x to i64
 ; CHECK: ret i64
 define i64 @narrow_signed_fshl_sext(i32 %x) {
 entry:

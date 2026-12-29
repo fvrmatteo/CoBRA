@@ -396,6 +396,22 @@ namespace cobra {
             && node_limit > kDemandedSumGroupLimit - kSumGroupRungs;
     }
 
+    // Boolean / exact-narrow readings spawned from a dominating cut or rung-0
+    // shared cut (4 rungs: 0..2 for dominating cut indices, 3 for rung-0 shared cut).
+    constexpr uint32_t kMaxCutBooleanRungs = kMaxDominatingCuts + 1;
+    constexpr uint32_t kCutBooleanLimit    = kDemandedSumGroupLimit - kSumGroupRungs;
+
+    constexpr uint32_t CutBooleanNodeLimit(uint32_t index) { return kCutBooleanLimit - index; }
+
+    constexpr bool IsCutBooleanLimit(uint32_t node_limit) {
+        return node_limit <= kCutBooleanLimit
+            && node_limit > kCutBooleanLimit - kMaxCutBooleanRungs;
+    }
+
+    constexpr bool IsBooleanCutLimit(uint32_t node_limit) {
+        return node_limit == kBooleanCutLimit || IsCutBooleanLimit(node_limit);
+    }
+
     constexpr bool IsWholeSumGroupLimit(uint32_t node_limit) {
         return IsSumGroupLimit(node_limit)
             && (kSumGroupLimit - node_limit) % (kMaxSliceWidth + 1) == 0;
