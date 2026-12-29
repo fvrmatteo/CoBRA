@@ -578,3 +578,231 @@ TEST(ShiftLiftingTest, AdjacentBitXorCarryAndScaledSub) {
         EXPECT_LT(elapsed_ms, 500) << "Deep tree took " << elapsed_ms << "ms";
     }
 }
+
+TEST(ShiftLiftingTest, HalfSubtractorAndHalfAdderShiftDifference) {
+    const std::vector< std::string > vars = { "a", "b" };
+    auto make_d_sub = []() {
+        return Expr::Add(
+            Expr::LogicalShr(Expr::BitwiseXor(Var(0), Var(1)), 1),
+            Expr::Negate(Expr::LogicalShr(Expr::Add(Var(0), Expr::Negate(Var(1))), 1))
+        );
+    };
+    auto make_d_add = []() {
+        return Expr::Add(
+            Expr::LogicalShr(Expr::Add(Var(0), Var(1)), 1),
+            Expr::Negate(Expr::LogicalShr(Expr::BitwiseXor(Var(0), Var(1)), 1))
+        );
+    };
+
+    // 1) Exact pilot40-r3 reproducer (`F555D7E662989DE5`):
+    //    `(((a ^ b) >>u 1) - ((a - b) >>u 1)) | (a - b)` under MSB-only demand == `a - b`.
+    for (uint32_t bw : { 8U, 32U, 64U }) {
+        const uint64_t msb = uint64_t{ 1 } << (bw - 1);
+        auto expr = Expr::BitwiseOr(make_d_sub(), Expr::Add(Var(0), Expr::Negate(Var(1))));
+        auto sig  = EvaluateBooleanSignature(*expr, 2, bw);
+        auto res  = Simplify(sig, vars, expr.get(), MaskedOptions(bw, msb));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified) << "bw=" << bw;
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kShr))
+            << Render(*res->expr, res->real_vars);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kOr))
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(400 + bw);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, bw);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, bw) & msb, Eval(*expr, in, bw) & msb);
+            EXPECT_EQ(
+                EvalOutcome(*res, vars, in, bw) & msb,
+                ((in[0] - in[1]) & Bitmask(bw)) & msb
+            );
+        }
+    }
+
+    // 2) Add & Sub duals under MSB-only demand:
+    //    `D_add & (a + b)` -> `0`, `D_add | (a + b)` -> `(a ^ b) | (a + b)`,
+    //    `D_sub ^ (a - b)` -> `(a ^ b) & (a - b)`.
+    {
+        const uint64_t msb = uint64_t{ 1 } << 63;
+        auto expr_zero = Expr::BitwiseAnd(make_d_add(), Expr::Add(Var(0), Var(1)));
+        auto res_zero  = Simplify(
+            EvaluateBooleanSignature(*expr_zero, 2, 64), vars, expr_zero.get(),
+            MaskedOptions(64, msb)
+        );
+        ASSERT_TRUE(res_zero.has_value());
+        ASSERT_EQ(res_zero->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res_zero->expr, Expr::Kind::kShr));
+        std::mt19937_64 rng(410);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(EvalOutcome(*res_zero, vars, in, 64) & msb, 0ULL);
+        }
+
+        auto expr_add_or = Expr::BitwiseOr(make_d_add(), Expr::Add(Var(0), Var(1)));
+        auto res_add_or  = Simplify(
+            EvaluateBooleanSignature(*expr_add_or, 2, 64), vars, expr_add_or.get(),
+            MaskedOptions(64, msb)
+        );
+        ASSERT_TRUE(res_add_or.has_value());
+        ASSERT_EQ(res_add_or->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res_add_or->expr, Expr::Kind::kShr));
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(
+                EvalOutcome(*res_add_or, vars, in, 64) & msb,
+                Eval(*expr_add_or, in, 64) & msb
+            );
+        }
+
+        auto expr_sub_xor = Expr::BitwiseXor(make_d_sub(), Expr::Add(Var(0), Expr::Negate(Var(1))));
+        auto res_sub_xor  = Simplify(
+            EvaluateBooleanSignature(*expr_sub_xor, 2, 64), vars, expr_sub_xor.get(),
+            MaskedOptions(64, msb)
+        );
+        ASSERT_TRUE(res_sub_xor.has_value());
+        ASSERT_EQ(res_sub_xor->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res_sub_xor->expr, Expr::Kind::kShr));
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(
+                EvalOutcome(*res_sub_xor, vars, in, 64) & msb,
+                Eval(*expr_sub_xor, in, 64) & msb
+            );
+        }
+    }
+
+    // 3) Case A — low-bit demanded (`Bitmask(W - 1)`): both `+D` and `-D` collapse cleanly.
+    {
+        const uint64_t low = Bitmask(63);
+        auto d_sub = make_d_sub();
+        auto r_sub = Simplify(
+            EvaluateBooleanSignature(*d_sub, 2, 64), vars, d_sub.get(), MaskedOptions(64, low)
+        );
+        ASSERT_TRUE(r_sub.has_value());
+        ASSERT_EQ(r_sub->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*r_sub->expr, Expr::Kind::kShr));
+
+        auto neg_d_sub = Expr::Negate(make_d_sub());
+        auto r_neg_sub = Simplify(
+            EvaluateBooleanSignature(*neg_d_sub, 2, 64), vars, neg_d_sub.get(),
+            MaskedOptions(64, low)
+        );
+        ASSERT_TRUE(r_neg_sub.has_value());
+        ASSERT_EQ(r_neg_sub->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*r_neg_sub->expr, Expr::Kind::kShr));
+
+        auto d_add = make_d_add();
+        auto r_add = Simplify(
+            EvaluateBooleanSignature(*d_add, 2, 64), vars, d_add.get(), MaskedOptions(64, low)
+        );
+        ASSERT_TRUE(r_add.has_value());
+        ASSERT_EQ(r_add->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*r_add->expr, Expr::Kind::kShr));
+
+        std::mt19937_64 rng(420);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(EvalOutcome(*r_sub, vars, in, 64) & low, (~in[0] & in[1]) & low);
+            EXPECT_EQ(EvalOutcome(*r_neg_sub, vars, in, 64) & low, (0ULL - (~in[0] & in[1])) & low);
+            EXPECT_EQ(EvalOutcome(*r_add, vars, in, 64) & low, (in[0] & in[1]) & low);
+        }
+    }
+
+    // 4) Soundness negative tests: `-D` and `D + c` under MSB-only demand MUST NOT drop `low_part`.
+    {
+        // Exhaustive check at W=4 on `-D_sub = ((a - b) >>u 1) - ((a ^ b) >>u 1)`.
+        const uint64_t msb4 = uint64_t{ 1 } << 3;
+        auto neg_d = Expr::Add(
+            Expr::LogicalShr(Expr::Add(Var(0), Expr::Negate(Var(1))), 1),
+            Expr::Negate(Expr::LogicalShr(Expr::BitwiseXor(Var(0), Var(1)), 1))
+        );
+        if (auto rw = RewriteShiftIdentities(*neg_d, msb4, 4)) {
+            for (uint64_t a = 0; a < 16; ++a) {
+                for (uint64_t b = 0; b < 16; ++b) {
+                    EXPECT_EQ(Eval(*rw, { a, b }, 4) & msb4, Eval(*neg_d, { a, b }, 4) & msb4)
+                        << "a=" << a << " b=" << b;
+                }
+            }
+        }
+        // Exhaustive check at W=4 on `D_sub + c` under MSB-only demand.
+        auto d_plus_c = Expr::Add(make_d_sub(), Var(2));
+        if (auto rw = RewriteShiftIdentities(*d_plus_c, msb4, 4)) {
+            for (uint64_t a = 0; a < 16; ++a) {
+                for (uint64_t b = 0; b < 16; ++b) {
+                    for (uint64_t c : { uint64_t{ 0 }, uint64_t{ 1 }, uint64_t{ 7 },
+                                        uint64_t{ 8 }, uint64_t{ 15 } }) {
+                        EXPECT_EQ(
+                            Eval(*rw, { a, b, c }, 4) & msb4,
+                            Eval(*d_plus_c, { a, b, c }, 4) & msb4
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5) Canonicalized constant subtraction `a + (-C)` paired with `a ^ C`, plus `a + C`.
+    {
+        const std::vector< std::string > v1 = { "a" };
+        const uint64_t C   = 0x123456789ABCDEF0ULL;
+        const uint64_t msb = uint64_t{ 1 } << 63;
+
+        auto expr_sub_c = Expr::BitwiseOr(
+            Expr::Add(
+                Expr::LogicalShr(Expr::BitwiseXor(Var(0), Const(C)), 1),
+                Expr::Negate(Expr::LogicalShr(Expr::Add(Var(0), Const(0ULL - C)), 1))
+            ),
+            Expr::Add(Var(0), Const(0ULL - C))
+        );
+        auto res_sub_c = Simplify(
+            EvaluateBooleanSignature(*expr_sub_c, 1, 64), v1, expr_sub_c.get(),
+            MaskedOptions(64, msb)
+        );
+        ASSERT_TRUE(res_sub_c.has_value());
+        ASSERT_EQ(res_sub_c->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res_sub_c->expr, Expr::Kind::kShr));
+
+        auto expr_add_c = Expr::BitwiseAnd(
+            Expr::Add(
+                Expr::LogicalShr(Expr::Add(Var(0), Const(C)), 1),
+                Expr::Negate(Expr::LogicalShr(Expr::BitwiseXor(Var(0), Const(C)), 1))
+            ),
+            Expr::Add(Var(0), Const(C))
+        );
+        auto res_add_c = Simplify(
+            EvaluateBooleanSignature(*expr_add_c, 1, 64), v1, expr_add_c.get(),
+            MaskedOptions(64, msb)
+        );
+        ASSERT_TRUE(res_add_c.has_value());
+        ASSERT_EQ(res_add_c->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res_add_c->expr, Expr::Kind::kShr));
+
+        std::mt19937_64 rng(430);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 1, 64);
+            EXPECT_EQ(
+                EvalOutcome(*res_sub_c, v1, in, 64) & msb,
+                ((in[0] - C) & msb)
+            );
+            EXPECT_EQ(EvalOutcome(*res_add_c, v1, in, 64) & msb, 0ULL);
+        }
+    }
+
+    // 6) Case C — full-width exact replacement: `D_sub | (a - b)` loses both shifts and
+    //    agrees at all 64 bits.
+    {
+        auto expr = Expr::BitwiseOr(make_d_sub(), Expr::Add(Var(0), Expr::Negate(Var(1))));
+        auto sig  = EvaluateBooleanSignature(*expr, 2, 64);
+        Options full_opts;
+        full_opts.bitwidth = 64;
+        auto res = Simplify(sig, vars, expr.get(), full_opts);
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(res->kind, SimplifyOutcome::Kind::kSimplified);
+        EXPECT_FALSE(ContainsType(*res->expr, Expr::Kind::kShr))
+            << Render(*res->expr, res->real_vars);
+        std::mt19937_64 rng(440);
+        for (int i = 0; i < 256; ++i) {
+            const auto in = RandomInputs(rng, 2, 64);
+            EXPECT_EQ(EvalOutcome(*res, vars, in, 64), Eval(*expr, in, 64));
+        }
+    }
+}

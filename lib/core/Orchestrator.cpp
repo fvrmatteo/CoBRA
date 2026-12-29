@@ -1706,6 +1706,38 @@ namespace cobra {
                                 }
                             }
                         }
+                        // Boolean absorption: `(A & B) | B == B` (across flattened AND factors).
+                        auto has_and_factor = [](const auto &self, const Expr &node,
+                                                 const Expr &target) -> bool {
+                            if (ExprStructurallyEqual(node, target)) {
+                                return true;
+                            }
+                            if (node.kind == Expr::Kind::kAnd && node.children.size() == 2) {
+                                return self(self, *node.children[0], target)
+                                    || self(self, *node.children[1], target);
+                            }
+                            return false;
+                        };
+                        for (size_t j = 0; j < terms.size();) {
+                            bool absorbed = false;
+                            if (terms[j]->kind == Expr::Kind::kAnd) {
+                                for (size_t i = 0; i < terms.size(); ++i) {
+                                    if (i != j
+                                        && has_and_factor(has_and_factor, *terms[j], *terms[i]))
+                                    {
+                                        absorbed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (absorbed) {
+                                terms.erase(terms.begin() + static_cast< ptrdiff_t >(j));
+                                changed          = true;
+                                meaningful_prune = true;
+                            } else {
+                                ++j;
+                            }
+                        }
                         // Merge shifted-mask slices sharing `(base, shift)`:
                         // `((x >> s) & M1) | ((x >> s) & M2) == (x >> s) & (M1 | M2)`.
                         for (size_t i = 0; i < terms.size(); ++i) {
@@ -2523,6 +2555,9 @@ namespace cobra {
                 if (auto pruned = PruneUndemandedBits(*rewritten, mask, bitwidth, pruned_rw, meaningful_rw);
                     pruned_rw && pruned != nullptr && !ExprStructurallyEqual(*pruned, *rewritten))
                 {
+                    if (meaningful_rw && ExprNodeCount(*pruned) < ExprNodeCount(*rewritten)) {
+                        strictly_reduced = true;
+                    }
                     rewritten = std::move(pruned);
                 }
                 auto real_vars                 = CompressToSupport(*rewritten, vars);
@@ -3021,6 +3056,9 @@ namespace cobra {
                             pruned_rw && pruned != nullptr
                             && !ExprStructurallyEqual(*pruned, *rewritten))
                         {
+                            if (meaningful_rw && ExprNodeCount(*pruned) < ExprNodeCount(*rewritten)) {
+                                strictly_reduced = true;
+                            }
                             rewritten = std::move(pruned);
                         }
                         auto real_vars                 = CompressToSupport(*rewritten, vars);

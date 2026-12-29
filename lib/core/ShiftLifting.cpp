@@ -1015,6 +1015,149 @@ namespace cobra {
                     }
                 }
 
+                // 2d. Exact half-subtractor / half-adder shift-difference identities
+                //     (valid for all `a, b` at any `W >= 2`, comparison-free):
+                //       `D_sub = ((a ^ b) >>u 1) - ((a - b) >>u 1)`
+                //         - bits `0..W-2`: `~a & b`
+                //         - bit `W-1`:     `~(a ^ b) & (a - b)`
+                //       `D_add = ((a + b) >>u 1) - ((a ^ b) >>u 1)`
+                //         - bits `0..W-2`: `a & b`
+                //         - bit `W-1`:     `(a ^ b) & ~(a + b)`
+                for (size_t i = 0; !rcr1_only && i < terms.size(); ++i) {
+                    if (!terms[i].expr || terms[i].expr->kind != Expr::Kind::kShr
+                        || terms[i].expr->constant_val != 1
+                        || terms[i].expr->children.size() != 1)
+                    {
+                        continue;
+                    }
+                    const Expr &sum = *terms[i].expr->children[0];
+                    if (SmallNodeCount(sum, 64) > 64 || HasComparison(sum)) { continue; }
+                    auto two = MatchTwoTermSum(sum);
+                    if (!two.has_value()) { continue; }
+
+                    for (size_t j = 0; j < terms.size(); ++j) {
+                        if (i == j || !terms[j].expr || terms[j].neg == terms[i].neg
+                            || terms[j].expr->kind != Expr::Kind::kShr
+                            || terms[j].expr->constant_val != 1
+                            || terms[j].expr->children.size() != 1)
+                        {
+                            continue;
+                        }
+                        const Expr &xnode = *terms[j].expr->children[0];
+                        if (xnode.kind != Expr::Kind::kXor || xnode.children.size() != 2) {
+                            continue;
+                        }
+                        bool is_sub                 = false;
+                        const Expr *a_expr          = nullptr;
+                        const Expr *b_expr          = nullptr;
+                        std::optional< uint64_t > b_const;
+
+                        const bool direct_match =
+                            (ExprStructurallyEqual(*xnode.children[0], *two->a)
+                             && ExprStructurallyEqual(*xnode.children[1], *two->b))
+                            || (ExprStructurallyEqual(*xnode.children[0], *two->b)
+                                && ExprStructurallyEqual(*xnode.children[1], *two->a));
+                        if (direct_match) {
+                            is_sub = two->is_sub;
+                            a_expr = two->a;
+                            b_expr = two->b;
+                        } else if (!two->is_sub) {
+                            // Canonicalized constant subtraction: `sum = a + (-C)` paired with
+                            // `xnode = a ^ C` (`C != 0`).
+                            const Expr *sum_var   = nullptr;
+                            uint64_t sum_const_v  = 0;
+                            if (IsConstantSubtree(*two->b)) {
+                                sum_var     = two->a;
+                                sum_const_v = EvalConstantExpr(*two->b, bitwidth) & full;
+                            } else if (IsConstantSubtree(*two->a)) {
+                                sum_var     = two->b;
+                                sum_const_v = EvalConstantExpr(*two->a, bitwidth) & full;
+                            }
+                            if (sum_var != nullptr) {
+                                const Expr *xor_var  = nullptr;
+                                uint64_t xor_const_v = 0;
+                                if (IsConstantSubtree(*xnode.children[1])) {
+                                    xor_var     = xnode.children[0].get();
+                                    xor_const_v = EvalConstantExpr(*xnode.children[1], bitwidth) & full;
+                                } else if (IsConstantSubtree(*xnode.children[0])) {
+                                    xor_var     = xnode.children[1].get();
+                                    xor_const_v = EvalConstantExpr(*xnode.children[0], bitwidth) & full;
+                                }
+                                if (xor_var != nullptr && xor_const_v != 0
+                                    && ExprStructurallyEqual(*sum_var, *xor_var)
+                                    && ModNeg(xor_const_v, bitwidth) == sum_const_v)
+                                {
+                                    is_sub  = true;
+                                    a_expr  = sum_var;
+                                    b_const = xor_const_v;
+                                }
+                            }
+                        }
+                        if (a_expr == nullptr) { continue; }
+
+                        auto clone_b = [&]() -> std::unique_ptr< Expr > {
+                            return b_const.has_value() ? Expr::Constant(*b_const)
+                                                       : CloneExpr(*b_expr);
+                        };
+                        auto make_low_part = [&]() -> std::unique_ptr< Expr > {
+                            return is_sub
+                                ? Expr::BitwiseAnd(Expr::BitwiseNot(CloneExpr(*a_expr)), clone_b())
+                                : Expr::BitwiseAnd(CloneExpr(*a_expr), clone_b());
+                        };
+                        auto make_msb_part = [&]() -> std::unique_ptr< Expr > {
+                            return is_sub
+                                ? Expr::BitwiseAnd(
+                                      Expr::BitwiseNot(CloneExpr(xnode)), CloneExpr(sum)
+                                  )
+                                : Expr::BitwiseAnd(
+                                      CloneExpr(xnode), Expr::BitwiseNot(CloneExpr(sum))
+                                  );
+                        };
+
+                        // `D_sub = (xor >> 1) - (sub >> 1)` (`i` is neg, `j` is pos);
+                        // `D_add = (add >> 1) - (xor >> 1)` (`i` is pos, `j` is neg).
+                        const bool is_pos_d = is_sub ? terms[i].neg : !terms[i].neg;
+                        size_t other_terms  = 0;
+                        for (size_t k = 0; k < terms.size(); ++k) {
+                            if (k != i && k != j && terms[k].expr) { ++other_terms; }
+                        }
+
+                        if ((demanded & msb) == 0) {
+                            // Case A: bit `W - 1` undemanded — carries only flow upward,
+                            // so `low_part` is exact for both `+D` and `-D` with any extra terms.
+                            terms[i].expr    = make_low_part();
+                            terms[i].neg     = !is_pos_d;
+                            terms[j].expr.reset();
+                            local_changed    = true;
+                            strictly_reduced = true;
+                            break;
+                        }
+                        if (demanded == msb && other_terms == 0 && is_pos_d) {
+                            // Case B: only bit `W - 1` demanded on standalone `+D`.
+                            // Must NOT fire for `-D` or `D + extra` because carries/borrows
+                            // from bits `0..W-2` flip bit `W - 1`.
+                            terms[i].expr    = make_msb_part();
+                            terms[i].neg     = false;
+                            terms[j].expr.reset();
+                            local_changed    = true;
+                            strictly_reduced = true;
+                            break;
+                        }
+                        // Case C: full-width exact replacement (all `W` bits, both signs,
+                        // any `other_terms`). Leave `strictly_reduced` unchanged so the
+                        // orchestrator accepts only when downstream passes yield a net win.
+                        const uint64_t low_bits = Bitmask(bitwidth - 1);
+                        terms[i].expr = Expr::BitwiseOr(
+                            Expr::BitwiseAnd(make_low_part(), Expr::Constant(low_bits)),
+                            Expr::BitwiseAnd(make_msb_part(), Expr::Constant(msb))
+                        );
+                        terms[i].neg = !is_pos_d;
+                        terms[j].expr.reset();
+                        local_changed = true;
+                        break;
+                    }
+                }
+
                 if (local_changed) {
                     changed = true;
                     auto rebuilt = RebuildAdditive(terms);
